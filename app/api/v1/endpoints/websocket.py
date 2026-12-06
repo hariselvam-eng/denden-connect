@@ -1,0 +1,391 @@
+
+import asyncio
+from uuid import UUID
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from pydantic import ValidationError
+
+from app.core.security import decode_access_token
+from app.db.session import AsyncSessionLocal
+from app.middleware.websocket_rate_limit import (
+    allow_websocket_auth,
+    allow_websocket_message,
+)
+from app.models.user import User
+from app.repositories import message_repository
+from app.schemas.message import MessageCreate, MessageResponse
+from app.services import message_service
+from app.websockets.events import (
+    AUTHENTICATE_EVENT,
+    CONNECTED_EVENT,
+    ERROR_EVENT,
+    MESSAGE_ACK_EVENT,
+    MESSAGE_SYNC_EVENT,
+    SEND_MESSAGE_EVENT,
+    SYNC_COMPLETE_EVENT,
+)
+from app.websockets.manager import manager
+
+
+router = APIRouter(tags=["WebSockets"])
+
+SYNC_BATCH_SIZE = 100
+
+
+@router.websocket("/ws/conversations/{conversation_id}")
+async def conversation_websocket(
+    websocket: WebSocket,
+    conversation_id: UUID,
+):
+    await websocket.accept()
+
+    client_ip = (
+        websocket.client.host
+        if websocket.client
+        else "unknown"
+    )
+
+    if not await allow_websocket_auth(client_ip):
+        await websocket.close(
+            code=4429,
+            reason="WebSocket authentication rate limit exceeded",
+        )
+        return
+
+    authenticated_user_id = None
+    username = None
+    connected = False
+
+    try:
+        # 1. Receive authentication and optional recovery cursor.
+        try:
+            auth_data = await asyncio.wait_for(
+                websocket.receive_json(),
+                timeout=10,
+            )
+        except asyncio.TimeoutError:
+            await websocket.close(
+                code=4408,
+                reason="Authentication timeout",
+            )
+            return
+        except (ValueError, TypeError):
+            await websocket.close(
+                code=4400,
+                reason="Malformed authentication payload",
+            )
+            return
+
+        if (
+            not isinstance(auth_data, dict)
+            or auth_data.get("type") != AUTHENTICATE_EVENT
+            or not isinstance(auth_data.get("access_token"), str)
+        ):
+            await websocket.close(
+                code=4401,
+                reason="Authentication required",
+            )
+            return
+
+        last_received_message_id = None
+        cursor_value = auth_data.get(
+            "last_received_message_id"
+        )
+
+        if cursor_value is not None:
+            try:
+                last_received_message_id = UUID(
+                    str(cursor_value)
+                )
+            except (
+                ValueError,
+                TypeError,
+                AttributeError,
+            ):
+                await websocket.close(
+                    code=4400,
+                    reason="Invalid synchronization cursor",
+                )
+                return
+
+        # 2. Validate JWT.
+        try:
+            authenticated_user_id = decode_access_token(
+                auth_data["access_token"]
+            )
+        except (ValueError, TypeError):
+            await websocket.close(
+                code=4401,
+                reason="Invalid access token",
+            )
+            return
+
+        # 3. Verify active user and conversation membership.
+        async with AsyncSessionLocal() as session:
+            authenticated_user = await session.get(
+                User,
+                authenticated_user_id,
+            )
+
+            if (
+                authenticated_user is None
+                or not authenticated_user.is_active
+            ):
+                await websocket.close(
+                    code=4401,
+                    reason="Invalid user",
+                )
+                return
+
+            is_member = (
+                await message_repository.is_conversation_member(
+                    session,
+                    conversation_id,
+                    authenticated_user.id,
+                )
+            )
+
+            if not is_member:
+                await websocket.close(
+                    code=4403,
+                    reason="Conversation access denied",
+                )
+                return
+
+            username = authenticated_user.username
+
+        # 4. Register before recovery.
+        # Live events can overlap recovery; clients deduplicate by message ID.
+        await manager.connect(
+            conversation_id,
+            websocket,
+        )
+        connected = True
+
+        await websocket.send_json({
+            "type": CONNECTED_EVENT,
+            "conversation_id": str(conversation_id),
+            "user_id": str(authenticated_user_id),
+            "username": username,
+        })
+
+        # 5. Recover messages missed while disconnected.
+        if last_received_message_id is not None:
+            sync_cursor = last_received_message_id
+
+            while True:
+                async with AsyncSessionLocal() as session:
+                    user = await session.get(
+                        User,
+                        authenticated_user_id,
+                    )
+
+                    if user is None or not user.is_active:
+                        await websocket.close(
+                            code=4401,
+                            reason="Invalid user",
+                        )
+                        return
+
+                    try:
+                        page = (
+                            await message_service.get_messages_after(
+                                session=session,
+                                conversation_id=conversation_id,
+                                user=user,
+                                after_id=sync_cursor,
+                                limit=SYNC_BATCH_SIZE,
+                            )
+                        )
+                    except message_service.MessageAccessError:
+                        await websocket.close(
+                            code=4403,
+                            reason="Conversation access denied",
+                        )
+                        return
+                    except message_service.InvalidMessageCursorError:
+                        await websocket.close(
+                            code=4400,
+                            reason="Invalid synchronization cursor",
+                        )
+                        return
+
+                    messages = page["messages"]
+                    has_more = page["has_more"]
+
+                    serialized_messages = [
+                        MessageResponse.model_validate(
+                            message
+                        ).model_dump(mode="json")
+                        for message in messages
+                    ]
+
+                if serialized_messages:
+                    await websocket.send_json({
+                        "type": MESSAGE_SYNC_EVENT,
+                        "messages": serialized_messages,
+                    })
+
+                    sync_cursor = UUID(
+                        serialized_messages[-1]["id"]
+                    )
+
+                if not has_more:
+                    break
+
+            await websocket.send_json({
+                "type": SYNC_COMPLETE_EVENT,
+                "conversation_id": str(conversation_id),
+                "last_received_message_id": str(sync_cursor),
+            })
+
+        # 6. Receive messages.
+        while True:
+            payload = await websocket.receive_json()
+
+            if not isinstance(payload, dict):
+                await websocket.send_json({
+                    "type": ERROR_EVENT,
+                    "detail": "Invalid event format",
+                })
+                continue
+
+            if payload.get("type") != SEND_MESSAGE_EVENT:
+                await websocket.send_json({
+                    "type": ERROR_EVENT,
+                    "detail": "Unsupported event type",
+                })
+                continue
+
+            # 7. Rate-limit recognized message attempts.
+            # Rejected messages do not reach validation or persistence.
+            if not await allow_websocket_message(
+                str(authenticated_user_id)
+            ):
+                await websocket.send_json({
+                    "type": ERROR_EVENT,
+                    "code": "message_rate_limited",
+                    "detail": (
+                        "Message rate limit exceeded. "
+                        "Try again later."
+                    ),
+                })
+                continue
+
+            # 8. Validate message payload.
+            try:
+                message_data = MessageCreate(
+                    client_message_id=payload.get(
+                        "client_message_id"
+                    ),
+                    content=payload.get("content", ""),
+                )
+            except ValidationError:
+                await websocket.send_json({
+                    "type": ERROR_EVENT,
+                    "detail": (
+                        "Invalid message. Provide a valid "
+                        "client_message_id UUID and non-empty content."
+                    ),
+                })
+                continue
+
+            # 9. Persist idempotently with transactional outbox.
+            async with AsyncSessionLocal() as session:
+                sender = await session.get(
+                    User,
+                    authenticated_user_id,
+                )
+
+                if sender is None or not sender.is_active:
+                    await websocket.send_json({
+                        "type": ERROR_EVENT,
+                        "detail": (
+                            "User account is no longer active"
+                        ),
+                    })
+                    await websocket.close(
+                        code=4401,
+                        reason="Invalid user",
+                    )
+                    return
+
+                try:
+                    message, created = (
+                        await message_service.send_message(
+                            session=session,
+                            conversation_id=conversation_id,
+                            sender=sender,
+                            client_message_id=(
+                                message_data.client_message_id
+                            ),
+                            content=message_data.content,
+                            reply_to_message_id=message_data.reply_to_message_id,
+                        )
+                    )
+
+                    response = (
+                        MessageResponse.model_validate(
+                            message
+                        ).model_dump(mode="json")
+                    )
+
+                except message_service.MessageAccessError:
+                    await websocket.send_json({
+                        "type": ERROR_EVENT,
+                        "detail": "Conversation access denied",
+                    })
+                    await websocket.close(
+                        code=4403,
+                        reason="Conversation access denied",
+                    )
+                    return
+
+                except message_service.InvalidReplyTargetError:
+                    await websocket.send_json({
+                        "type": ERROR_EVENT,
+                        "code": "invalid_reply_target",
+                        "detail": "Reply target not found in this conversation",
+                    })
+                    continue
+
+                except message_service.IdempotencyConflictError:
+                    await websocket.send_json({
+                        "type": ERROR_EVENT,
+                        "code": "idempotency_conflict",
+                        "client_message_id": str(
+                            message_data.client_message_id
+                        ),
+                        "detail": (
+                            "This client_message_id was already used "
+                            "with different content. Use a new UUID "
+                            "for a new message."
+                        ),
+                    })
+                    continue
+
+            # 10. ACK durable persistence.
+            await websocket.send_json({
+                "type": MESSAGE_ACK_EVENT,
+                "data": {
+                    "message_id": response["id"],
+                    "client_message_id": response[
+                        "client_message_id"
+                    ],
+                    "created": created,
+                    "created_at": response["created_at"],
+                },
+            })
+
+            # Redis publication/broadcast happens asynchronously
+            # through the transactional outbox worker.
+
+    except WebSocketDisconnect:
+        pass
+
+    finally:
+        if connected:
+            await manager.disconnect(
+                conversation_id,
+                websocket,
+            )
