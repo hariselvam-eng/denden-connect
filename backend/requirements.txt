@@ -1,0 +1,5 @@
+﻿-r requirements-docker.txt
+
+pytest
+pytest-asyncio
+httpx

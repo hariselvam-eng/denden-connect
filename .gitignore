@@ -1,17 +1,47 @@
 .venv/
-venv/
 __pycache__/
 *.py[cod]
 .env
+.pytest_cache/
+.mypy_cache/
+.idea/
+.vscode/
+scripts/.websocket_cursors.json
+deployment/docker/.env
+
+# Local environments and secrets
+.env
 .env.*
 !.env.example
+deployment/docker/.env
+.venv/
+venv/
+
+# Python and test artifacts
+__pycache__/
+*.py[cod]
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 .coverage
 htmlcov/
+
+# Build artifacts
 dist/
 build/
 *.log
-.idea/
-.vscode/
+
+# Monorepo local-only files
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.bak
