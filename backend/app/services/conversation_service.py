@@ -11,6 +11,7 @@ from app.models import (
     User,
 )
 from app.repositories import conversation_repository
+from app.models.outbox_event import OutboxEvent
 
 
 class ConversationNotFoundError(Exception):
@@ -346,3 +347,65 @@ async def update_group_title(
         session,
         conversation_id,
     )
+
+async def mark_conversation_read(
+    session: AsyncSession,
+    conversation_id: UUID,
+    user_id: UUID,
+    last_read_message_id: UUID | None,
+):
+    try:
+        membership = await conversation_repository.get_membership(
+            session,
+            conversation_id,
+            user_id,
+        )
+
+        if membership is None:
+            raise NotConversationParticipantError
+
+        previous_last_read_at = membership.last_read_at
+        previous_last_read_message_id = membership.last_read_message_id
+
+        membership = await conversation_repository.mark_conversation_read(
+            session,
+            conversation_id,
+            user_id,
+            last_read_message_id,
+        )
+
+        cursor_advanced = (
+            membership.last_read_message_id is not None
+            and membership.last_read_message_id != previous_last_read_message_id
+            and (
+                previous_last_read_at is None
+                or membership.last_read_at >= previous_last_read_at
+            )
+        )
+
+        if cursor_advanced:
+            session.add(
+                OutboxEvent(
+                    event_type="conversation.read",
+                    aggregate_id=conversation_id,
+                    payload={
+                        "conversation_id": str(conversation_id),
+                        "event": {
+                            "type": "conversation.read",
+                            "data": {
+                                "conversation_id": str(conversation_id),
+                                "user_id": str(user_id),
+                                "last_read_at": membership.last_read_at.isoformat(),
+                                "last_read_message_id": str(membership.last_read_message_id),
+                            },
+                        },
+                    },
+                )
+            )
+
+        await session.commit()
+        return membership
+
+    except Exception:
+        await session.rollback()
+        raise

@@ -1,4 +1,4 @@
-
+﻿
 import uuid
 from datetime import datetime
 
@@ -53,6 +53,10 @@ class ConversationParticipant(Base):
         DateTime(timezone=True),
         nullable=True,
     )
+    last_read_message_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        nullable=True,
+    )
 
     conversation: Mapped["Conversation"] = relationship(
         back_populates="participants",
@@ -61,3 +65,4 @@ class ConversationParticipant(Base):
     user: Mapped["User"] = relationship(
         back_populates="memberships",
     )
+

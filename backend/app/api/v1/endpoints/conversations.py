@@ -1,6 +1,7 @@
 
 from uuid import UUID
 
+from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,6 +19,10 @@ from app.schemas.conversation import (
     UpdateConversationRequest,
 )
 from app.services import conversation_service
+
+
+class MarkConversationReadRequest(BaseModel):
+    last_read_message_id: UUID | None = None
 
 
 router = APIRouter(
@@ -196,5 +201,27 @@ async def update_conversation(
             current_user.id,
             payload.title,
         )
+    except Exception as exc:
+        raise_conversation_http_error(exc)
+
+@router.post(
+    "/{conversation_id}/read",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def mark_conversation_read(
+    conversation_id: UUID,
+    payload: MarkConversationReadRequest,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db),
+):
+    try:
+        await conversation_service.mark_conversation_read(
+            session,
+            conversation_id,
+            current_user.id,
+            payload.last_read_message_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise_conversation_http_error(exc)

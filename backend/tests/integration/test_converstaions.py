@@ -3,7 +3,7 @@ import pytest
 from uuid import uuid4
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import async_sessionmaker
-
+from app.models import ConversationParticipant, Message
 from app.models.outbox_event import OutboxEvent
 
 PASSWORD = "StrongPassword123!"
@@ -740,3 +740,428 @@ async def test_concurrent_duplicate_messages_create_only_one_message(client):
 
     assert len(messages) == 1
     assert messages[0]["client_message_id"] == client_message_id
+
+@pytest.mark.asyncio
+async def test_mark_conversation_read_advances_to_submitted_message(client):
+    sender = await create_user(client, "read_cursor_sender")
+    reader = await create_user(client, "read_cursor_reader")
+
+    group = await client.post(
+        "/api/v1/conversations/group",
+        headers=auth(sender),
+        json={
+            "title": "Read Cursor Test",
+            "participant_ids": [reader["id"]],
+        },
+    )
+    assert group.status_code == 201
+    conversation_id = group.json()["id"]
+
+    message_ids = []
+    for content in ["First", "Second", "Third"]:
+        response = await client.post(
+            f"/api/v1/conversations/{conversation_id}/messages",
+            headers=auth(sender),
+            json={
+                "client_message_id": str(uuid4()),
+                "content": content,
+            },
+        )
+        assert response.status_code == 201
+        message_ids.append(response.json()["id"])
+
+    response = await client.post(
+        f"/api/v1/conversations/{conversation_id}/read",
+        headers=auth(reader),
+        json={"last_read_message_id": message_ids[1]},
+    )
+
+    assert response.status_code == 204
+
+    conversations = await client.get(
+        "/api/v1/conversations",
+        headers=auth(reader),
+    )
+    assert conversations.status_code == 200
+
+    item = next(
+        c for c in conversations.json()["conversations"]
+        if c["id"] == conversation_id
+    )
+    assert item["unread_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_mark_conversation_read_rejects_foreign_message(client):
+    sender = await create_user(client, "foreign_cursor_sender")
+    reader = await create_user(client, "foreign_cursor_reader")
+    outsider = await create_user(client, "foreign_cursor_outsider")
+
+    group_one = await client.post(
+        "/api/v1/conversations/group",
+        headers=auth(sender),
+        json={
+            "title": "Cursor Group One",
+            "participant_ids": [reader["id"]],
+        },
+    )
+    group_two = await client.post(
+        "/api/v1/conversations/group",
+        headers=auth(outsider),
+        json={
+            "title": "Cursor Group Two",
+            "participant_ids": [sender["id"]],
+        },
+    )
+
+    conversation_one = group_one.json()["id"]
+    conversation_two = group_two.json()["id"]
+
+    foreign_message = await client.post(
+        f"/api/v1/conversations/{conversation_two}/messages",
+        headers=auth(outsider),
+        json={
+            "client_message_id": str(uuid4()),
+            "content": "Foreign message",
+        },
+    )
+    assert foreign_message.status_code == 201
+
+    response = await client.post(
+        f"/api/v1/conversations/{conversation_one}/read",
+        headers=auth(reader),
+        json={
+            "last_read_message_id": foreign_message.json()["id"],
+        },
+    )
+
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_null_read_cursor_does_not_mark_messages_read(client):
+    sender = await create_user(client, "null_cursor_sender")
+    reader = await create_user(client, "null_cursor_reader")
+
+    group = await client.post(
+        "/api/v1/conversations/group",
+        headers=auth(sender),
+        json={
+            "title": "Null Cursor Test",
+            "participant_ids": [reader["id"]],
+        },
+    )
+    conversation_id = group.json()["id"]
+
+    for content in ["Unread one", "Unread two"]:
+        response = await client.post(
+            f"/api/v1/conversations/{conversation_id}/messages",
+            headers=auth(sender),
+            json={
+                "client_message_id": str(uuid4()),
+                "content": content,
+            },
+        )
+        assert response.status_code == 201
+
+    response = await client.post(
+        f"/api/v1/conversations/{conversation_id}/read",
+        headers=auth(reader),
+        json={"last_read_message_id": None},
+    )
+    assert response.status_code == 204
+
+    conversations = await client.get(
+        "/api/v1/conversations",
+        headers=auth(reader),
+    )
+    item = next(
+        c for c in conversations.json()["conversations"]
+        if c["id"] == conversation_id
+    )
+    assert item["unread_count"] == 2
+
+@pytest.mark.asyncio
+async def test_read_cursor_never_regresses_and_duplicate_requests_emit_no_duplicate_event(
+    client,
+    test_engine,
+):
+    sender = await create_user(client, "cursor_monotonic_sender")
+    reader = await create_user(client, "cursor_monotonic_reader")
+
+    group = await client.post(
+        "/api/v1/conversations/group",
+        headers=auth(sender),
+        json={
+            "title": "Cursor Monotonicity",
+            "participant_ids": [reader["id"]],
+        },
+    )
+    assert group.status_code == 201
+    conversation_id = group.json()["id"]
+
+    message_ids = []
+    for content in ["Cursor A", "Cursor B", "Cursor C"]:
+        response = await client.post(
+            f"/api/v1/conversations/{conversation_id}/messages",
+            headers=auth(sender),
+            json={
+                "client_message_id": str(uuid4()),
+                "content": content,
+            },
+        )
+        assert response.status_code == 201
+        message_ids.append(response.json()["id"])
+
+    endpoint = f"/api/v1/conversations/{conversation_id}/read"
+
+    # Advance cursor to message C.
+    advanced = await client.post(
+        endpoint,
+        headers=auth(reader),
+        json={"last_read_message_id": message_ids[2]},
+    )
+    assert advanced.status_code == 204
+
+    # Submit stale cursor A; cursor must remain at C.
+    stale = await client.post(
+        endpoint,
+        headers=auth(reader),
+        json={"last_read_message_id": message_ids[0]},
+    )
+    assert stale.status_code == 204
+
+    # Repeating the current cursor must not create another event.
+    duplicate = await client.post(
+        endpoint,
+        headers=auth(reader),
+        json={"last_read_message_id": message_ids[2]},
+    )
+    assert duplicate.status_code == 204
+
+    TestSession = async_sessionmaker(
+        bind=test_engine,
+        expire_on_commit=False,
+    )
+
+    async with TestSession() as session:
+        membership = await session.scalar(
+            select(ConversationParticipant).where(
+                ConversationParticipant.conversation_id == conversation_id,
+                ConversationParticipant.user_id == reader["id"],
+            )
+        )
+
+        events = (
+            await session.execute(
+                select(OutboxEvent).where(
+                    OutboxEvent.aggregate_id == conversation_id,
+                    OutboxEvent.event_type == "conversation.read",
+                )
+            )
+        ).scalars().all()
+
+    assert membership.last_read_message_id is not None
+    assert str(membership.last_read_message_id) == message_ids[2]
+    assert len(events) == 1
+
+
+@pytest.mark.asyncio
+async def test_read_cursor_outbox_payload_matches_advanced_cursor(
+    client,
+    test_engine,
+):
+    sender = await create_user(client, "cursor_payload_sender")
+    reader = await create_user(client, "cursor_payload_reader")
+
+    group = await client.post(
+        "/api/v1/conversations/group",
+        headers=auth(sender),
+        json={
+            "title": "Cursor Outbox Payload",
+            "participant_ids": [reader["id"]],
+        },
+    )
+    assert group.status_code == 201
+    conversation_id = group.json()["id"]
+
+    message = await client.post(
+        f"/api/v1/conversations/{conversation_id}/messages",
+        headers=auth(sender),
+        json={
+            "client_message_id": str(uuid4()),
+            "content": "Payload cursor target",
+        },
+    )
+    assert message.status_code == 201
+    message_id = message.json()["id"]
+
+    response = await client.post(
+        f"/api/v1/conversations/{conversation_id}/read",
+        headers=auth(reader),
+        json={"last_read_message_id": message_id},
+    )
+    assert response.status_code == 204
+
+    TestSession = async_sessionmaker(
+        bind=test_engine,
+        expire_on_commit=False,
+    )
+
+    async with TestSession() as session:
+        event = await session.scalar(
+            select(OutboxEvent).where(
+                OutboxEvent.aggregate_id == conversation_id,
+                OutboxEvent.event_type == "conversation.read",
+            )
+        )
+
+    assert event is not None
+    assert event.payload["conversation_id"] == conversation_id
+    event_data = event.payload["event"]["data"]
+    assert event_data["conversation_id"] == conversation_id
+    assert event_data["user_id"] == reader["id"]
+    assert event_data["last_read_message_id"] == message_id
+    assert event_data["last_read_at"]
+
+
+@pytest.mark.asyncio
+async def test_equal_timestamp_read_cursor_uses_message_id_tiebreaker(
+    client,
+    test_engine,
+):
+    sender = await create_user(client, "cursor_equal_sender")
+    reader = await create_user(client, "cursor_equal_reader")
+
+    group = await client.post(
+        "/api/v1/conversations/group",
+        headers=auth(sender),
+        json={
+            "title": "Equal Timestamp Cursor",
+            "participant_ids": [reader["id"]],
+        },
+    )
+    assert group.status_code == 201
+    conversation_id = group.json()["id"]
+
+    message_ids = []
+    for content in ["Equal time A", "Equal time B"]:
+        response = await client.post(
+            f"/api/v1/conversations/{conversation_id}/messages",
+            headers=auth(sender),
+            json={
+                "client_message_id": str(uuid4()),
+                "content": content,
+            },
+        )
+        assert response.status_code == 201
+        message_ids.append(response.json()["id"])
+
+    TestSession = async_sessionmaker(
+        bind=test_engine,
+        expire_on_commit=False,
+    )
+
+    async with TestSession() as session:
+        messages = (
+            await session.execute(
+                select(Message).where(Message.id.in_(message_ids))
+            )
+        ).scalars().all()
+
+        # Force both rows to the same timestamp to exercise the tie-break.
+        common_timestamp = messages[0].created_at
+        for row in messages:
+            row.created_at = common_timestamp
+        await session.commit()
+
+    # Establish the smaller UUID cursor first.
+    ordered_ids = sorted(message_ids)
+
+    first = await client.post(
+        f"/api/v1/conversations/{conversation_id}/read",
+        headers=auth(reader),
+        json={"last_read_message_id": ordered_ids[0]},
+    )
+    assert first.status_code == 204
+
+    second = await client.post(
+        f"/api/v1/conversations/{conversation_id}/read",
+        headers=auth(reader),
+        json={"last_read_message_id": ordered_ids[1]},
+    )
+    assert second.status_code == 204
+
+    async with TestSession() as session:
+        membership = await session.scalar(
+            select(ConversationParticipant).where(
+                ConversationParticipant.conversation_id == conversation_id,
+                ConversationParticipant.user_id == reader["id"],
+            )
+        )
+
+    assert str(membership.last_read_message_id) == ordered_ids[1]
+
+
+@pytest.mark.asyncio
+async def test_read_cursor_current_message_missing_does_not_silently_regress(
+    client,
+    test_engine,
+):
+    sender = await create_user(client, "cursor_missing_sender")
+    reader = await create_user(client, "cursor_missing_reader")
+
+    group = await client.post(
+        "/api/v1/conversations/group",
+        headers=auth(sender),
+        json={
+            "title": "Missing Current Cursor",
+            "participant_ids": [reader["id"]],
+        },
+    )
+    assert group.status_code == 201
+    conversation_id = group.json()["id"]
+
+    message_ids = []
+    for content in ["Old target", "New target"]:
+        response = await client.post(
+            f"/api/v1/conversations/{conversation_id}/messages",
+            headers=auth(sender),
+            json={
+                "client_message_id": str(uuid4()),
+                "content": content,
+            },
+        )
+        assert response.status_code == 201
+        message_ids.append(response.json()["id"])
+
+    endpoint = f"/api/v1/conversations/{conversation_id}/read"
+
+    advanced = await client.post(
+        endpoint,
+        headers=auth(reader),
+        json={"last_read_message_id": message_ids[1]},
+    )
+    assert advanced.status_code == 204
+
+    # Simulate an inconsistent/deleted stored cursor row while the
+    # participant record still retains its cursor reference.
+    TestSession = async_sessionmaker(
+        bind=test_engine,
+        expire_on_commit=False,
+    )
+
+    async with TestSession() as session:
+        current_message = await session.get(Message, message_ids[1])
+        assert current_message is not None
+        await session.delete(current_message)
+        await session.commit()
+
+    stale = await client.post(
+        endpoint,
+        headers=auth(reader),
+        json={"last_read_message_id": message_ids[0]},
+    )
+
+    # The desired behavior is rejection rather than silent cursor regression.
+    assert stale.status_code in (409, 422)

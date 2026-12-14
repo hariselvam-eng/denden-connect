@@ -1,7 +1,7 @@
-﻿
+
 from uuid import UUID
 from sqlalchemy.orm import aliased
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -81,9 +81,24 @@ async def list_user_conversations(
             Message.conversation_id == Conversation.id,
             Message.sender_id != user_id,
             Message.deleted_at.is_(None),
-            Message.created_at > func.coalesce(
-                membership.last_read_at,
-                membership.joined_at,
+            or_(
+                and_(
+                    membership.last_read_message_id.is_not(None),
+                    or_(
+                        Message.created_at > membership.last_read_at,
+                        and_(
+                            Message.created_at == membership.last_read_at,
+                            Message.id > membership.last_read_message_id,
+                        ),
+                    ),
+                ),
+                and_(
+                    membership.last_read_message_id.is_(None),
+                    Message.created_at > func.coalesce(
+                        membership.last_read_at,
+                        membership.joined_at,
+                    ),
+                ),
             ),
         )
         .correlate(Conversation, membership)
@@ -153,3 +168,72 @@ async def list_user_conversation_ids(
     result = await session.execute(statement)
     return list(result.scalars().all())
 
+
+
+async def mark_conversation_read(
+    session: AsyncSession,
+    conversation_id: UUID,
+    user_id: UUID,
+    last_read_message_id: UUID | None,
+):
+    membership = await get_membership(
+        session,
+        conversation_id,
+        user_id,
+    )
+
+    if membership is None:
+        return None
+
+    # An empty loaded page must not advance or clear the read cursor.
+    if last_read_message_id is None:
+        return membership
+
+    # Validate the requested cursor message.
+    message = await session.scalar(
+        select(Message).where(
+            Message.id == last_read_message_id,
+            Message.conversation_id == conversation_id,
+            Message.deleted_at.is_(None),
+        )
+    )
+
+    if message is None:
+        raise ValueError(
+            "Read cursor message is not in this conversation or is deleted"
+        )
+
+    # Retrieve the currently stored cursor message.
+    current = None
+
+    if membership.last_read_message_id is not None:
+        current = await session.scalar(
+            select(Message).where(
+                Message.id == membership.last_read_message_id,
+                Message.conversation_id == conversation_id,
+            )
+        )
+
+        # Do not silently regress if the stored cursor is inconsistent.
+        if current is None:
+            raise ValueError(
+                "Stored read cursor message no longer exists"
+            )
+
+    # Prevent cursor regression using timestamp and UUID tie-breaker.
+    if current is not None and (
+        message.created_at < current.created_at
+        or (
+            message.created_at == current.created_at
+            and message.id <= current.id
+        )
+    ):
+        return membership
+
+    # Advance the cursor.
+    membership.last_read_at = message.created_at
+    membership.last_read_message_id = message.id
+
+    await session.flush()
+
+    return membership
