@@ -1,0 +1,28 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.log
+.idea/
+.vscode/
+# Local audit and generated artifacts
+audit_part_*.txt
+backend_audit_bundle.txt
+backend_tree.txt
+openapi-output.json
+phase11-security-report.txt
+phase12-backup/
+
+# Test cache
+.pytest_cache/
+reports/phase10_before_dependency_remediation.txt
