@@ -10,6 +10,14 @@ import type {
 } from "../types/chat";
 
 export const chatApi = {
+  async markConversationRead(
+    conversationId: string,
+    lastReadMessageId: string | null,
+  ): Promise<void> {
+    await api.post(`/conversations/${conversationId}/read`, {
+      last_read_message_id: lastReadMessageId,
+    });
+  },
   async getConversations(
     limit = 20,
     offset = 0,

@@ -1,4 +1,3 @@
-﻿
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ArrowLeft,
@@ -106,9 +105,13 @@ export default function ChatPage() {
 
       // Fetch participant details to resolve direct-chat display names.
       const detailed = await Promise.all(
-        result.conversations.map((conversation) =>
-          chatApi.getConversation(conversation.id),
-        ),
+        result.conversations.map(async (conversation) => {
+          const detail = await chatApi.getConversation(conversation.id);
+          return {
+            ...detail,
+            unread_count: conversation.unread_count ?? 0,
+          };
+        }),
       );
 
       setConversations(detailed);
@@ -163,6 +166,26 @@ const result = await chatApi.getMessages(conversationId, 50);
         );
 
         setMessages(ordered);
+
+        // The conversation is now open and its messages have loaded.
+        try {
+          await chatApi.markConversationRead(
+            conversationId,
+            ordered.length > 0 ? ordered[ordered.length - 1].id : null,
+          );
+          if (!cancelled) {
+            setConversations((current) =>
+              current.map((item) =>
+                item.id === conversationId
+                  ? { ...item, unread_count: 0 }
+                  : item,
+              ),
+            );
+          }
+        } catch {
+          // Keep the unread badge if the server did not confirm read status.
+        }
+
       } catch {
         if (!cancelled) {
           setMessages([]);
@@ -484,9 +507,21 @@ const result = await chatApi.getMessages(conversationId, 50);
                         <span className="truncate text-sm font-semibold text-gray-800">
                           {name}
                         </span>
-                        <span className="shrink-0 text-[11px] text-gray-400">
-                          {lastUpdated}
-                        </span>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span className="text-[11px] text-gray-400">
+                            {lastUpdated}
+                          </span>
+                          {conversation.unread_count > 0 && (
+                            <span
+                              aria-label={`${conversation.unread_count} unread messages`}
+                              className="flex min-w-5 items-center justify-center rounded-full bg-violet-600 px-1.5 py-0.5 text-[10px] font-bold text-white"
+                            >
+                              {conversation.unread_count > 99
+                                ? "99+"
+                                : conversation.unread_count}
+                            </span>
+                          )}
+                        </div>
                       </div>
                       <p className="mt-1 truncate text-xs text-gray-500">
                         {conversation.type === "group"
@@ -797,4 +832,3 @@ const result = await chatApi.getMessages(conversationId, 50);
     </main>
   );
 }
-

@@ -13,6 +13,7 @@ export interface Conversation {
   created_by_id: string;
   created_at: string;
   updated_at: string;
+  unread_count: number;
 }
 
 export interface ConversationDetail extends Conversation {
