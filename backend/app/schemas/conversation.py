@@ -37,6 +37,7 @@ class GroupConversationCreate(BaseModel):
         return self
 
 
+
 class ParticipantResponse(BaseModel):
     user_id: UUID
     username: str = Field(
@@ -44,8 +45,11 @@ class ParticipantResponse(BaseModel):
     )
     role: str
     joined_at: datetime
+    last_read_at: datetime | None = None
+    last_read_message_id: UUID | None = None
 
     model_config = ConfigDict(from_attributes=True)
+
 
 
 class ConversationResponse(BaseModel):

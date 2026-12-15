@@ -52,6 +52,28 @@ function getInitials(name: string) {
     .join("");
 }
 
+function hasReadMessage(
+  message: Message,
+  participant: {
+    last_read_at: string | null;
+    last_read_message_id: string | null;
+  },
+) {
+  if (!participant.last_read_at) return false;
+
+  const messageTime = new Date(message.created_at).getTime();
+  const readTime = new Date(participant.last_read_at).getTime();
+
+  if (messageTime < readTime) return true;
+  if (messageTime > readTime) return false;
+
+  // Same timestamp: use the message UUID tie-breaker,
+  // consistent with the backend cursor ordering.
+  if (!participant.last_read_message_id) return false;
+
+  return message.id <= participant.last_read_message_id;
+}
+
 export default function ChatPage() {
   const currentUser = useAuthStore((state) => state.user);
 
@@ -251,6 +273,48 @@ const result = await chatApi.getMessages(conversationId, 50);
       accessToken,
       (event) => {
         if (disposed) return;
+
+if (event.type === "conversation.read" && event.data) {
+  const readEvent = event.data as {
+    conversation_id: string;
+    user_id: string;
+    last_read_at: string;
+    last_read_message_id: string;
+  };
+
+  if (readEvent.conversation_id !== activeId) return;
+
+  setConversations((current) =>
+    current.map((conversation) => {
+      if (conversation.id !== activeId) return conversation;
+
+      return {
+        ...conversation,
+        participants: conversation.participants.map((participant) => {
+          if (participant.user_id !== readEvent.user_id) {
+            return participant;
+          }
+
+          const oldTime = participant.last_read_at
+            ? new Date(participant.last_read_at).getTime()
+            : 0;
+
+          const newTime = new Date(readEvent.last_read_at).getTime();
+
+          if (newTime < oldTime) return participant;
+
+          return {
+            ...participant,
+            last_read_at: readEvent.last_read_at,
+            last_read_message_id: readEvent.last_read_message_id,
+          };
+        }),
+      };
+    }),
+  );
+
+  return;
+}
 
         const incoming: Message[] =
           event.type === "message.created" && event.data
@@ -705,9 +769,27 @@ const result = await chatApi.getMessages(conversationId, 50);
 
                         <div className="mt-2 flex items-center justify-end gap-1 text-[10px] text-gray-400">
                           {formatTime(msg.created_at)}
-                          {mine && (
-                            <CheckCheck size={13} className="text-blue-400" />
-                          )}
+
+{mine && activeConversation.type === "direct" && (() => {
+  const recipient = activeConversation.participants.find(
+    (participant) => participant.user_id !== currentUser?.id,
+  );
+
+  const seen = recipient
+    ? hasReadMessage(msg, recipient)
+    : false;
+
+  return (
+    <span
+      title={seen ? "Seen" : "Sent"}
+      aria-label={seen ? "Seen" : "Sent"}
+      className={seen ? "text-blue-400" : "text-gray-400"}
+    >
+      <CheckCheck size={13} />
+    </span>
+  );
+})()}
+
                         </div>
                       </div>
                     </div>

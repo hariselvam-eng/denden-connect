@@ -1,10 +1,14 @@
 
+
 export interface Participant {
   user_id: string;
   username: string;
   role: string;
   joined_at: string;
+  last_read_at: string | null;
+  last_read_message_id: string | null;
 }
+
 
 export interface Conversation {
   id: string;
