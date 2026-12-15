@@ -1,11 +1,12 @@
 
 from uuid import UUID
 from sqlalchemy.orm import aliased
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.models import Conversation, ConversationParticipant, Message
+
 
 
 async def get_conversation(session, conversation_id):
@@ -104,9 +105,48 @@ async def list_user_conversations(
         .correlate(Conversation, membership)
         .scalar_subquery()
     )
+    latest_message = (
+        select(Message)
+        .where(Message.conversation_id == Conversation.id)
+        .order_by(Message.created_at.desc(), Message.id.desc())
+        .limit(1)
+        .correlate(Conversation)
+        .scalar_subquery()
+    )
+    last_message_preview = (
+        select(Message.content)
+        .where(Message.conversation_id == Conversation.id)
+        .order_by(Message.created_at.desc(), Message.id.desc())
+        .limit(1)
+        .correlate(Conversation)
+        .scalar_subquery()
+    )
 
+    last_message_at = (
+        select(Message.created_at)
+        .where(Message.conversation_id == Conversation.id)
+        .order_by(Message.created_at.desc(), Message.id.desc())
+        .limit(1)
+        .correlate(Conversation)
+        .scalar_subquery()
+    )
+
+    last_message_deleted = (
+        select(Message.deleted_at.is_not(None))
+        .where(Message.conversation_id == Conversation.id)
+        .order_by(Message.created_at.desc(), Message.id.desc())
+        .limit(1)
+        .correlate(Conversation)
+        .scalar_subquery()
+    )
     statement = (
-        select(Conversation, unread_count.label("unread_count"))
+            select(
+        Conversation,
+        unread_count.label("unread_count"),
+        last_message_preview.label("last_message_preview"),
+        last_message_at.label("last_message_at"),
+        last_message_deleted.label("last_message_deleted"),
+    )
         .join(
             membership,
             membership.conversation_id == Conversation.id,
@@ -124,8 +164,11 @@ async def list_user_conversations(
     result = await session.execute(statement)
 
     conversations = []
-    for conversation, unread in result.all():
+    for conversation, unread, preview, message_at, deleted in result.all():
         conversation.unread_count = int(unread or 0)
+        conversation.last_message_preview = preview
+        conversation.last_message_at = message_at
+        conversation.last_message_deleted = bool(deleted or False)
         conversations.append(conversation)
 
     return conversations, total or 0

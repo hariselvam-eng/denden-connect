@@ -81,21 +81,33 @@ export default function ChatPage() {
     useState<ConversationDetail[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
+  const [messagesConversationId, setMessagesConversationId] =
+    useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [message, setMessage] = useState("");
   const [mobileSidebar, setMobileSidebar] = useState(false);
 
   const [newChatOpen, setNewChatOpen] = useState(false);
   const [userQuery, setUserQuery] = useState("");
+  const [userResultsQuery, setUserResultsQuery] = useState("");
   const [userResults, setUserResults] = useState<PublicUser[]>([]);
   const [searchingUsers, setSearchingUsers] = useState(false);
   const [startingConversation, setStartingConversation] = useState(false);
   const [userSearchError, setUserSearchError] = useState<string | null>(null);
 
   const [loadingConversations, setLoadingConversations] = useState(true);
-  const [loadingMessages, setLoadingMessages] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const shouldShowUserResults =
+    newChatOpen && userQuery.trim().length >= 2;
+  const visibleMessages =
+    activeId && messagesConversationId === activeId ? messages : [];
+  const loadingMessages = Boolean(activeId && messagesConversationId !== activeId);
+  const visibleUserResults =
+    shouldShowUserResults && userResultsQuery === userQuery.trim()
+      ? userResults
+      : [];
 
   const activeConversation = conversations.find(
     (conversation) => conversation.id === activeId,
@@ -119,61 +131,86 @@ export default function ChatPage() {
   );
 
   const loadConversations = useCallback(async () => {
-    setLoadingConversations(true);
+  try {
+    const result = await chatApi.getConversations();
+
+    const detailed = await Promise.all(
+      result.conversations.map(async (conversation) => {
+        const detail = await chatApi.getConversation(conversation.id);
+
+        return {
+          ...detail,
+          unread_count: conversation.unread_count ?? 0,
+          last_message_preview:
+            conversation.last_message_preview ?? null,
+          last_message_at: conversation.last_message_at ?? null,
+          last_message_deleted:
+            conversation.last_message_deleted ?? false,
+          updated_at: conversation.updated_at,
+        };
+      }),
+    );
+
+    setConversations(detailed);
+
+    setActiveId((current) => {
+      if (current && detailed.some((item) => item.id === current)) {
+        return current;
+      }
+
+      return detailed[0]?.id ?? null;
+    });
+
     setError(null);
+  } catch {
+    setError("Couldn't load conversations. Please try again.");
+  } finally {
+    setLoadingConversations(false);
+  }
+}, []);
 
-    try {
-      const result = await chatApi.getConversations();
+useEffect(() => {
+  let cancelled = false;
 
-      // Fetch participant details to resolve direct-chat display names.
-      const detailed = await Promise.all(
-        result.conversations.map(async (conversation) => {
-          const detail = await chatApi.getConversation(conversation.id);
-          return {
-            ...detail,
-            unread_count: conversation.unread_count ?? 0,
-          };
-        }),
-      );
-
-      setConversations(detailed);
-
-      setActiveId((current) => {
-        if (current && detailed.some((item) => item.id === current)) {
-          return current;
-        }
-
-        return detailed[0]?.id ?? null;
-      });
-    } catch {
-      setError("Couldn't load conversations. Please try again.");
-    } finally {
-      setLoadingConversations(false);
+  queueMicrotask(() => {
+    if (!cancelled) {
+      void loadConversations();
     }
-  }, []);
+  });
 
-  useEffect(() => {
-    void loadConversations();
-  }, [loadConversations]);
+  return () => {
+    cancelled = true;
+  };
+}, [loadConversations]);
 useEffect(() => {
   const refreshUnreadCounts = async () => {
     try {
       const result = await chatApi.getConversations();
 
       setConversations((current) =>
-        current.map((conversation) => {
-          const updated = result.conversations.find(
-            (item) => item.id === conversation.id,
-          );
-
-          return updated
-            ? {
-                ...conversation,
-                unread_count: updated.unread_count ?? 0,
-              }
-            : conversation;
-        }),
+  current
+    .map((conversation) => {
+      const updated = result.conversations.find(
+        (item) => item.id === conversation.id,
       );
+
+      return updated
+        ? {
+            ...conversation,
+            unread_count: updated.unread_count ?? 0,
+            last_message_preview: updated.last_message_preview ?? null,
+            last_message_at: updated.last_message_at ?? null,
+            last_message_deleted: updated.last_message_deleted ?? false,
+            updated_at: updated.updated_at,
+          }
+        : conversation;
+    })
+    .sort(
+      (a, b) =>
+        new Date(b.updated_at).getTime() -
+        new Date(a.updated_at).getTime(),
+    ),
+);
     } catch {
       // Keep existing unread counts if refresh fails.
     }
@@ -191,76 +228,63 @@ useEffect(() => {
     window.removeEventListener("focus", refreshUnreadCounts);
   };
 }, []);
-  useEffect(() => {
-    if (!activeId) {
-      setMessages([]);
-      return;
-    }
+ useEffect(() => {
+  if (!activeId) {
+    return;
+  }
 
-    let cancelled = false;
+  let cancelled = false;
+  const conversationId = activeId;
 
-    async function loadMessages() {
-      setLoadingMessages(true);
+  async function loadMessages() {
+    try {
+      const result = await chatApi.getMessages(conversationId, 50);
+
+      if (cancelled) return;
+
+      const ordered = [...result.messages].sort(
+        (a, b) =>
+          new Date(a.created_at).getTime() -
+          new Date(b.created_at).getTime(),
+      );
+
+      setMessages(ordered);
+      setMessagesConversationId(conversationId);
       setError(null);
 
       try {
-        const conversationId = activeId;
-
-if (!conversationId) {
-  setMessages([]);
-  setLoadingMessages(false);
-  return;
-}
-
-const result = await chatApi.getMessages(conversationId, 50);
-
-        if (cancelled) return;
-
-        const ordered = [...result.messages].sort(
-          (a, b) =>
-            new Date(a.created_at).getTime() -
-            new Date(b.created_at).getTime(),
+        await chatApi.markConversationRead(
+          conversationId,
+          ordered.length > 0 ? ordered[ordered.length - 1].id : null,
         );
 
-        setMessages(ordered);
-
-        // The conversation is now open and its messages have loaded.
-        try {
-          await chatApi.markConversationRead(
-            conversationId,
-            ordered.length > 0 ? ordered[ordered.length - 1].id : null,
+        if (!cancelled) {
+          setConversations((current) =>
+            current.map((item) =>
+              item.id === conversationId
+                ? { ...item, unread_count: 0 }
+                : item,
+            ),
           );
-          if (!cancelled) {
-            setConversations((current) =>
-              current.map((item) =>
-                item.id === conversationId
-                  ? { ...item, unread_count: 0 }
-                  : item,
-              ),
-            );
-          }
-        } catch {
-          // Keep the unread badge if the server did not confirm read status.
         }
-
       } catch {
-        if (!cancelled) {
-          setMessages([]);
+        // Keep unread badge if the server did not confirm read status.
+      }
+    } catch {
+      if (!cancelled) {
+        setMessages([]);
+        setMessagesConversationId(conversationId);
           setError("Couldn't load messages for this conversation.");
-        }
-      } finally {
-        if (!cancelled) {
-          setLoadingMessages(false);
-        }
       }
     }
+  }
 
-    void loadMessages();
+  void loadMessages();
 
-    return () => {
-      cancelled = true;
-    };
-  }, [activeId]);
+  return () => {
+    cancelled = true;
+  };
+}, [activeId]);
   // Realtime incoming messages. REST remains the send/persistence path.
   useEffect(() => {
     const accessToken = useAuthStore.getState().accessToken;
@@ -412,46 +436,46 @@ if (event.type === "conversation.read" && event.data) {
       disposed = true;
       socketHandle.close();
     };
-  }, [activeId]);
-
+}, [activeId, currentUser?.id]);
   useEffect(() => {
-    const query = userQuery.trim();
+  const query = userQuery.trim();
 
-    if (!newChatOpen || query.length < 2) {
-      setUserResults([]);
-      setSearchingUsers(false);
-      setUserSearchError(null);
-      return;
-    }
+  if (!newChatOpen || query.length < 2) {
+    return;
+  }
 
-    let cancelled = false;
+  let cancelled = false;
+
+  const timeoutId = window.setTimeout(async () => {
     setSearchingUsers(true);
     setUserSearchError(null);
+    try {
+      const result = await chatApi.searchUsers(query);
 
-    const timeoutId = window.setTimeout(async () => {
-      try {
-        const result = await chatApi.searchUsers(query);
-        if (!cancelled) {
-          setUserResults(
-            result.users.filter((user) => user.id !== currentUser?.id),
-          );
-        }
-      } catch {
-        if (!cancelled) {
-          setUserResults([]);
-          setUserSearchError("Couldn't search users. Please try again.");
-        }
-      } finally {
-        if (!cancelled) setSearchingUsers(false);
+      if (!cancelled) {
+        setUserResultsQuery(query);
+        setUserResults(
+          result.users.filter((user) => user.id !== currentUser?.id),
+        );
       }
-    }, 350);
+    } catch {
+      if (!cancelled) {
+        setUserResultsQuery(query);
+        setUserResults([]);
+        setUserSearchError("Couldn't search users. Please try again.");
+      }
+    } finally {
+      if (!cancelled) {
+        setSearchingUsers(false);
+      }
+    }
+  }, 350);
 
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timeoutId);
-    };
-  }, [userQuery, newChatOpen, currentUser?.id]);
-
+  return () => {
+    cancelled = true;
+    window.clearTimeout(timeoutId);
+  };
+}, [userQuery, newChatOpen, currentUser?.id]);
   async function startDirectChat(user: PublicUser) {
     if (startingConversation) return;
 
@@ -500,26 +524,30 @@ if (event.type === "conversation.read" && event.data) {
       return;
     }
 
+    const conversationId = activeId;
     setSending(true);
     setError(null);
 
     try {
-      const created = await chatApi.sendMessage(activeId, {
+      const created = await chatApi.sendMessage(conversationId, {
         client_message_id: crypto.randomUUID(),
         content,
       });
 
-      setMessages((current) => {
-        if (current.some((item) => item.id === created.id)) {
-          return current;
-        }
+      if (activeId === conversationId) {
+        setMessagesConversationId(conversationId);
+        setMessages((current) => {
+          if (current.some((item) => item.id === created.id)) {
+            return current;
+          }
 
-        return [...current, created].sort(
-          (a, b) =>
-            new Date(a.created_at).getTime() -
-            new Date(b.created_at).getTime(),
-        );
-      });
+          return [...current, created].sort(
+            (a, b) =>
+              new Date(a.created_at).getTime() -
+              new Date(b.created_at).getTime(),
+          );
+        });
+      }
 
       setMessage("");
     } catch {
@@ -550,7 +578,10 @@ if (event.type === "conversation.read" && event.data) {
               </div>
             </div>
             <button
-              onClick={() => void loadConversations()}
+              onClick={() => {
+  setLoadingConversations(true);
+  void loadConversations();
+}}
               className="rounded-xl p-2 text-gray-500 hover:bg-gray-100"
               aria-label="Refresh conversations"
             >
@@ -617,8 +648,26 @@ if (event.type === "conversation.read" && event.data) {
                   currentUser?.id ?? "",
                 );
 
-                const lastUpdated = formatTime(conversation.updated_at);
+const lastUpdated = formatTime(
+  conversation.last_message_at ?? conversation.updated_at,
+);
 
+const latestPreview = conversation.last_message_deleted
+  ? "This message was deleted"
+  : conversation.last_message_preview?.trim() || "";
+
+const inboxPreview =
+  conversation.unread_count === 1
+    ? latestPreview || "1 new message"
+    : conversation.unread_count >= 2 &&
+        conversation.unread_count <= 4
+      ? `${conversation.unread_count} new messages`
+      : conversation.unread_count > 4
+        ? "4+ new messages"
+        : latestPreview ||
+          (conversation.type === "group"
+            ? "Group conversation"
+            : "Direct conversation");
                 return (
                   <button
                     key={conversation.id}
@@ -638,27 +687,19 @@ if (event.type === "conversation.read" && event.data) {
                         <span className="truncate text-sm font-semibold text-gray-800">
                           {name}
                         </span>
-                        <div className="flex shrink-0 items-center gap-2">
-                          <span className="text-[11px] text-gray-400">
-                            {lastUpdated}
-                          </span>
-                          {conversation.unread_count > 0 && (
-                            <span
-                              aria-label={`${conversation.unread_count} unread messages`}
-                              className="flex min-w-5 items-center justify-center rounded-full bg-violet-600 px-1.5 py-0.5 text-[10px] font-bold text-white"
-                            >
-                              {conversation.unread_count > 99
-                                ? "99+"
-                                : conversation.unread_count}
-                            </span>
-                          )}
-                        </div>
+                        <span className="shrink-0 text-[11px] text-gray-400">
+  {lastUpdated}
+</span>
                       </div>
-                      <p className="mt-1 truncate text-xs text-gray-500">
-                        {conversation.type === "group"
-                          ? "Group conversation"
-                          : "Direct conversation"}
-                      </p>
+                      <p
+  className={`mt-1 truncate text-xs ${
+    conversation.unread_count > 0
+      ? "font-semibold text-gray-800"
+      : "text-gray-500"
+  }`}
+>
+  {inboxPreview}
+</p>
                     </div>
                   </button>
                 );
@@ -738,13 +779,13 @@ if (event.type === "conversation.read" && event.data) {
                   </p>
                 )}
 
-                {!loadingMessages && messages.length === 0 && (
+                {!loadingMessages && visibleMessages.length === 0 && (
                   <p className="py-8 text-center text-sm text-gray-400">
                     No messages yet. Start the conversation!
                   </p>
                 )}
 
-                {messages.map((msg) => {
+               {visibleMessages.map((msg) => {
                   const mine = msg.sender_id === currentUser?.id;
 
                   return (
@@ -935,13 +976,13 @@ if (event.type === "conversation.read" && event.data) {
                 {!searchingUsers &&
                   !userSearchError &&
                   userQuery.trim().length >= 2 &&
-                  userResults.length === 0 && (
+                  visibleUserResults.length === 0 && (
                     <p className="py-8 text-center text-sm text-gray-400">
                       No matching users found.
                     </p>
                   )}
 
-                {userResults.map((user) => (
+{visibleUserResults.map((user) => (
                   <button
                     key={user.id}
                     type="button"

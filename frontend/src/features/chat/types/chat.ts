@@ -18,6 +18,9 @@ export interface Conversation {
   created_at: string;
   updated_at: string;
   unread_count: number;
+  last_message_preview: string | null;
+last_message_at: string | null;
+last_message_deleted: boolean;
 }
 
 export interface ConversationDetail extends Conversation {

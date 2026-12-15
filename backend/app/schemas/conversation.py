@@ -62,7 +62,9 @@ class ConversationResponse(BaseModel):
     unread_count: int = 0
 
     model_config = ConfigDict(from_attributes=True)
-
+    last_message_preview: str | None = None
+    last_message_at: datetime | None = None
+    last_message_deleted: bool = False
 
 class ConversationDetailResponse(ConversationResponse):
     participants: list[ParticipantResponse]

@@ -8,6 +8,8 @@ from app.models.outbox_event import OutboxEvent
 from app.repositories import message_repository
 from app.schemas.message import MessageResponse
 
+from sqlalchemy import update, func
+from app.models import Conversation
 
 class MessageAccessError(Exception):
     pass
@@ -80,7 +82,11 @@ async def send_message(
         # Only newly inserted messages should produce an outbox event.
         if created:
             response = MessageResponse.model_validate(message)
-
+            await session.execute(
+                update(Conversation)
+                .where(Conversation.id == conversation_id)
+                .values(updated_at=func.now())
+            )
             outbox_event = OutboxEvent(
                 event_type="message.created",
                 aggregate_id=conversation_id,
@@ -149,7 +155,7 @@ async def forward_message(
 
         if created:
             response = MessageResponse.model_validate(forwarded)
-
+            destination_conversation_id
             session.add(
                 OutboxEvent(
                     event_type="message.forwarded",
