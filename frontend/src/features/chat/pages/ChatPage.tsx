@@ -133,7 +133,42 @@ export default function ChatPage() {
   useEffect(() => {
     void loadConversations();
   }, [loadConversations]);
+useEffect(() => {
+  const refreshUnreadCounts = async () => {
+    try {
+      const result = await chatApi.getConversations();
 
+      setConversations((current) =>
+        current.map((conversation) => {
+          const updated = result.conversations.find(
+            (item) => item.id === conversation.id,
+          );
+
+          return updated
+            ? {
+                ...conversation,
+                unread_count: updated.unread_count ?? 0,
+              }
+            : conversation;
+        }),
+      );
+    } catch {
+      // Keep existing unread counts if refresh fails.
+    }
+  };
+
+  const interval = window.setInterval(
+    () => void refreshUnreadCounts(),
+    3000,
+  );
+
+  window.addEventListener("focus", refreshUnreadCounts);
+
+  return () => {
+    window.clearInterval(interval);
+    window.removeEventListener("focus", refreshUnreadCounts);
+  };
+}, []);
   useEffect(() => {
     if (!activeId) {
       setMessages([]);
@@ -244,6 +279,38 @@ const result = await chatApi.getMessages(conversationId, 50);
               new Date(b.created_at).getTime(),
           );
         });
+
+        // Only advance the read cursor for incoming messages while this tab
+        // is visible and focused on the active conversation.
+        if (document.visibilityState === "visible" &&
+            document.hasFocus() && currentUser?.id) {
+          const newestIncoming = [...relevant]
+            .filter((item) => item.sender_id !== currentUser.id)
+            .sort(
+              (a, b) =>
+                new Date(a.created_at).getTime() -
+                new Date(b.created_at).getTime(),
+            )
+            .at(-1);
+
+          if (newestIncoming) {
+            void chatApi
+              .markConversationRead(activeId, newestIncoming.id)
+              .then(() => {
+                if (disposed) return;
+                setConversations((current) =>
+                  current.map((conversation) =>
+                    conversation.id === activeId
+                      ? { ...conversation, unread_count: 0 }
+                      : conversation,
+                  ),
+                );
+              })
+              .catch(() => {
+                // Keep the server-derived unread count if marking read fails.
+              });
+          }
+        }
 
         const newestTime = relevant.reduce(
           (latest, item) =>
