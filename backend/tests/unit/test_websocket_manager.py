@@ -231,3 +231,115 @@ async def test_connect_without_accept_registers_socket():
 
     websocket.accept.assert_not_awaited()
     assert websocket in manager.active_connections[conversation_id]
+# VIVRE_INBOX_WEBSOCKET_TESTS
+
+# ---------------------------------------------------------
+# 9. User inbox connection lifecycle
+# ---------------------------------------------------------
+@pytest.mark.asyncio
+async def test_user_inbox_connect_and_disconnect():
+    manager = ConnectionManager()
+    user_id = uuid4()
+    websocket = AsyncMock()
+
+    await manager.connect_user(user_id, websocket, accept=False)
+
+    assert websocket in manager.active_user_connections[user_id]
+
+    await manager.disconnect_user(user_id, websocket)
+
+    assert user_id not in manager.active_user_connections
+
+
+# ---------------------------------------------------------
+# 10. User inbox broadcast
+# ---------------------------------------------------------
+@pytest.mark.asyncio
+async def test_user_inbox_broadcast_sends_event():
+    manager = ConnectionManager()
+    user_id = uuid4()
+    websocket = AsyncMock()
+    event = {
+        "type": "inbox.changed",
+        "conversation_id": str(uuid4()),
+    }
+
+    await manager.connect_user(user_id, websocket, accept=False)
+    await manager.broadcast_user_local(user_id, event)
+
+    websocket.send_json.assert_awaited_once_with(event)
+
+
+# ---------------------------------------------------------
+# 11. Redis event delivers inbox notification
+# ---------------------------------------------------------
+@pytest.mark.asyncio
+async def test_listener_delivers_inbox_notification():
+    manager = ConnectionManager()
+
+    user_id = uuid4()
+    conversation_id = uuid4()
+    event_id = str(uuid4())
+    websocket = AsyncMock()
+
+    await manager.connect_user(user_id, websocket, accept=False)
+
+    payload = {
+        "event_id": event_id,
+        "conversation_id": str(conversation_id),
+        "event": {
+            "type": "message.created",
+            "message_id": str(uuid4()),
+        },
+        "recipient_user_ids": [str(user_id)],
+    }
+
+    class FakePubSub:
+        async def listen(self):
+            yield {
+                "type": "message",
+                "data": json.dumps(payload),
+            }
+
+    manager.pubsub = FakePubSub()
+
+    await manager._listen_for_events()
+
+    websocket.send_json.assert_awaited_once_with({
+        "type": "inbox.changed",
+        "conversation_id": str(conversation_id),
+        "cause": "message.created",
+        "event_id": event_id,
+    })
+
+
+# ---------------------------------------------------------
+# 12. Publish includes recipient user IDs
+# ---------------------------------------------------------
+@pytest.mark.asyncio
+async def test_publish_includes_recipient_user_ids():
+    manager = ConnectionManager()
+
+    conversation_id = uuid4()
+    recipient_ids = [str(uuid4()), str(uuid4())]
+
+    fake_redis = AsyncMock()
+    manager.redis = fake_redis
+    manager.listener_task = asyncio.create_task(asyncio.sleep(60))
+
+    try:
+        await manager.publish(
+            conversation_id,
+            {"type": "message.created"},
+            recipient_user_ids=recipient_ids,
+        )
+    finally:
+        manager.listener_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await manager.listener_task
+
+    published_payload = json.loads(
+        fake_redis.publish.await_args.args[1]
+    )
+
+    assert published_payload["recipient_user_ids"] == recipient_ids

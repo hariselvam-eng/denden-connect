@@ -548,3 +548,114 @@ async def conversation_websocket(
 
             except Exception:
                 pass
+
+@router.websocket("/ws/inbox")
+async def inbox_websocket(websocket: WebSocket):
+    """
+    Authenticated user-level socket for inbox and conversation-list updates.
+
+    The first frame must be:
+    {
+        "type": "authenticate",
+        "access_token": "..."
+    }
+    """
+    await websocket.accept()
+
+    client_ip = (
+        websocket.client.host
+        if websocket.client
+        else "unknown"
+    )
+
+    if not await allow_websocket_auth(client_ip):
+        await websocket.close(
+            code=4429,
+            reason="WebSocket authentication rate limit exceeded",
+        )
+        return
+
+    authenticated_user_id = None
+    connected = False
+
+    try:
+        try:
+            auth_data = await asyncio.wait_for(
+                websocket.receive_json(),
+                timeout=10,
+            )
+        except asyncio.TimeoutError:
+            await websocket.close(
+                code=4408,
+                reason="Authentication timeout",
+            )
+            return
+        except (ValueError, TypeError):
+            await websocket.close(
+                code=4400,
+                reason="Malformed authentication payload",
+            )
+            return
+
+        if (
+            not isinstance(auth_data, dict)
+            or auth_data.get("type") != AUTHENTICATE_EVENT
+            or not isinstance(auth_data.get("access_token"), str)
+        ):
+            await websocket.close(
+                code=4401,
+                reason="Authentication required",
+            )
+            return
+
+        try:
+            authenticated_user_id = decode_access_token(
+                auth_data["access_token"]
+            )
+        except (ValueError, TypeError):
+            await websocket.close(
+                code=4401,
+                reason="Invalid access token",
+            )
+            return
+
+        async with AsyncSessionLocal() as session:
+            user = await session.get(
+                User,
+                authenticated_user_id,
+            )
+
+            if user is None or not user.is_active:
+                await websocket.close(
+                    code=4401,
+                    reason="Invalid user",
+                )
+                return
+
+        await manager.connect_user(
+            authenticated_user_id,
+            websocket,
+            accept=False,
+        )
+        connected = True
+
+        await websocket.send_json({
+            "type": "connected",
+            "scope": "inbox",
+            "user_id": str(authenticated_user_id),
+        })
+
+        # Keep the socket alive until the client disconnects.
+        # Inbox events are pushed by the Redis listener.
+        while True:
+            await websocket.receive_text()
+
+    except WebSocketDisconnect:
+        pass
+
+    finally:
+        if connected and authenticated_user_id is not None:
+            await manager.disconnect_user(
+                authenticated_user_id,
+                websocket,
+            )

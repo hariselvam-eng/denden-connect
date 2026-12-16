@@ -290,3 +290,42 @@ async def test_process_batch_continues_after_failure(monkeypatch):
 )
 def test_retry_delay_exponential_backoff_and_cap(attempts, expected):
     assert outbox_worker.retry_delay(attempts) == expected
+# VIVRE_OUTBOX_RECIPIENT_TESTS
+
+# ---------------------------------------------------------
+# Outbox preserves recipient user IDs when publishing
+# ---------------------------------------------------------
+@pytest.mark.asyncio
+async def test_publish_event_preserves_recipient_user_ids(monkeypatch):
+    token = uuid4()
+    event = FakeEvent(token=token)
+
+    recipient_ids = [str(uuid4()), str(uuid4())]
+
+    event.payload["recipient_user_ids"] = recipient_ids
+
+    published = {}
+
+    async def fake_publish(channel, data):
+        published["channel"] = channel
+        published["payload"] = json.loads(data)
+
+    monkeypatch.setattr(
+        outbox_worker,
+        "AsyncSessionLocal",
+        FakeSessionFactory(event),
+    )
+
+    monkeypatch.setattr(
+        outbox_worker.redis_client,
+        "publish",
+        fake_publish,
+    )
+
+    result = await outbox_worker.publish_event(event.id, token)
+
+    assert result is True
+    assert published["payload"]["recipient_user_ids"] == recipient_ids
+    assert published["payload"]["conversation_id"] == event.payload["conversation_id"]
+    assert published["payload"]["event"]["type"] == event.payload["event"]["type"]
+    assert published["payload"]["event"]["event_id"] == str(event.id)

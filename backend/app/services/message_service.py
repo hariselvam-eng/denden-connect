@@ -8,8 +8,8 @@ from app.models.outbox_event import OutboxEvent
 from app.repositories import message_repository
 from app.schemas.message import MessageResponse
 
-from sqlalchemy import update, func
-from app.models import Conversation
+from sqlalchemy import select, update, func
+from app.models import Conversation, ConversationParticipant
 
 class MessageAccessError(Exception):
     pass
@@ -87,6 +87,16 @@ async def send_message(
                 .where(Conversation.id == conversation_id)
                 .values(updated_at=func.now())
             )
+            recipient_result = await session.execute(
+                select(ConversationParticipant.user_id).where(
+                    ConversationParticipant.conversation_id == conversation_id
+                )
+            )
+            recipient_user_ids = [
+                str(user_id)
+                for user_id in recipient_result.scalars().all()
+            ]
+
             outbox_event = OutboxEvent(
                 event_type="message.created",
                 aggregate_id=conversation_id,
@@ -95,6 +105,7 @@ async def send_message(
                     "event": {
                         "type": "message.created",
                         "data": response.model_dump(mode="json"),
+                    "recipient_user_ids": recipient_user_ids,
                     },
                 },
             )
@@ -156,6 +167,18 @@ async def forward_message(
         if created:
             response = MessageResponse.model_validate(forwarded)
             destination_conversation_id
+
+            recipient_result = await session.execute(
+                select(ConversationParticipant.user_id).where(
+                    ConversationParticipant.conversation_id
+                    == destination_conversation_id
+                )
+            )
+            recipient_user_ids = [
+                str(user_id)
+                for user_id in recipient_result.scalars().all()
+            ]
+
             session.add(
                 OutboxEvent(
                     event_type="message.forwarded",
@@ -165,6 +188,7 @@ async def forward_message(
                         "event": {
                             "type": "message.forwarded",
                             "data": response.model_dump(mode="json"),
+                        "recipient_user_ids": recipient_user_ids,
                         },
                     },
                 )

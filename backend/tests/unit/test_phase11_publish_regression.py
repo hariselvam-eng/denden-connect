@@ -101,3 +101,41 @@ def test_processed_event_cache_is_bounded(monkeypatch):
         manager._remember_event(str(uuid4()))
 
     assert len(manager.processed_event_ids) == 3
+
+# VIVRE_INBOX_PUBLISH_REGRESSION_TESTS
+
+# ---------------------------------------------------------
+# Publish keeps conversation event and recipient metadata
+# ---------------------------------------------------------
+@pytest.mark.asyncio
+async def test_publish_preserves_event_and_recipient_metadata():
+    manager = ConnectionManager()
+
+    conversation_id = uuid4()
+    recipient_ids = [str(uuid4()), str(uuid4())]
+
+    manager.redis = AsyncMock()
+    manager.listener_task = asyncio.create_task(asyncio.sleep(60))
+
+    event = {
+        "type": "message.created",
+        "message_id": str(uuid4()),
+    }
+
+    try:
+        await manager.publish(
+            conversation_id,
+            event,
+            recipient_user_ids=recipient_ids,
+        )
+    finally:
+        manager.listener_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await manager.listener_task
+
+    payload = json.loads(manager.redis.publish.await_args.args[1])
+
+    assert payload["conversation_id"] == str(conversation_id)
+    assert payload["event"] == event
+    assert payload["recipient_user_ids"] == recipient_ids
+    assert UUID(payload["event_id"])

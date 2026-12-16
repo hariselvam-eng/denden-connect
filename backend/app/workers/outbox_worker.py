@@ -210,8 +210,16 @@ async def publish_event(
     #   "conversation_id": "...",
     #   "event": {"type": "..."}
     # }
+
+    # Existing payload structure:
+    # {
+    #   "conversation_id": "...",
+    #   "event": {"type": "..."},
+    #   "recipient_user_ids": ["...", "..."]  # optional
+    # }
     conversation_id = event_payload.get("conversation_id")
     event_data = event_payload.get("event")
+    recipient_user_ids = event_payload.get("recipient_user_ids", [])
 
     if not conversation_id:
         raise ValueError(
@@ -223,7 +231,17 @@ async def publish_event(
             f"Outbox event {event_id} missing valid event object"
         )
 
+    if not isinstance(recipient_user_ids, list):
+        raise ValueError(
+            f"Outbox event {event_id} has invalid recipient_user_ids"
+        )
+
     conversation_id = str(uuid.UUID(str(conversation_id)))
+
+    normalized_recipient_ids = [
+        str(uuid.UUID(str(user_id)))
+        for user_id in recipient_user_ids
+    ]
 
     outgoing_event = dict(event_data)
     outgoing_event["event_id"] = str(event_id)
@@ -232,12 +250,14 @@ async def publish_event(
         "event_id": str(event_id),
         "conversation_id": conversation_id,
         "event": outgoing_event,
+        "recipient_user_ids": normalized_recipient_ids,
     }
 
     await redis.publish(
         REDIS_CHANNEL,
         json.dumps(envelope, default=str),
     )
+
 
     # Fenced acknowledgement. Only current lease owner can ack.
     async with factory() as session:

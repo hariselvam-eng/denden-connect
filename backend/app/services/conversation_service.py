@@ -162,6 +162,33 @@ async def create_group_conversation(
         )
 
     session.add_all(memberships)
+
+    # Notify every participant that a new group was created.
+    # This event is committed atomically with the group and memberships.
+    session.add(
+        OutboxEvent(
+            event_type="conversation.created",
+            aggregate_id=conversation.id,
+            payload={
+                "conversation_id": str(conversation.id),
+                "recipient_user_ids": [
+                    str(user_id) for user_id in sorted(all_user_ids, key=str)
+                ],
+                "event": {
+                    "type": "conversation.created",
+                    "data": {
+                        "conversation_id": str(conversation.id),
+                        "title": conversation.title,
+                        "created_by_id": str(creator.id),
+                        "participant_user_ids": [
+                            str(user_id) for user_id in sorted(all_user_ids, key=str)
+                        ],
+                    },
+                },
+            },
+        )
+    )
+
     await session.commit()
 
     return await conversation_repository.get_conversation(

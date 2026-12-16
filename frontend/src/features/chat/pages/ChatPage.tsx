@@ -1,15 +1,20 @@
+
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ArrowLeft,
   CheckCheck,
+  Loader2,
   MessageCircle,
   MoreHorizontal,
+  Plus,
   Search,
   Send,
   Users,
   X,
-  Plus,
-  Loader2,
+  Settings,
+  UserPlus,
+  UserMinus,
+  Pencil,
 } from "lucide-react";
 
 import { chatApi } from "../services/chat-api";
@@ -21,11 +26,24 @@ import type {
 } from "../types/chat";
 import { useAuthStore } from "../../../stores/auth-store";
 
+import { createUserNotificationSocket } from "../services/user-notification-socket";
+
 function formatTime(value: string) {
-  return new Date(value).toLocaleTimeString([], {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleTimeString([], {
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+function getInitials(name: string) {
+  return name
+    .split(" ")
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((part) => part[0]?.toUpperCase() ?? "")
+    .join("");
 }
 
 function getConversationName(
@@ -36,20 +54,11 @@ function getConversationName(
     return conversation.title || "Untitled group";
   }
 
-  const otherParticipant = conversation.participants.find(
+  const other = conversation.participants.find(
     (participant) => participant.user_id !== currentUserId,
   );
 
-  return otherParticipant?.username || conversation.title || "Direct conversation";
-}
-
-function getInitials(name: string) {
-  return name
-    .split(" ")
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((part) => part[0]?.toUpperCase() ?? "")
-    .join("");
+  return other?.username || conversation.title || "Direct conversation";
 }
 
 function hasReadMessage(
@@ -67,11 +76,44 @@ function hasReadMessage(
   if (messageTime < readTime) return true;
   if (messageTime > readTime) return false;
 
-  // Same timestamp: use the message UUID tie-breaker,
-  // consistent with the backend cursor ordering.
   if (!participant.last_read_message_id) return false;
-
   return message.id <= participant.last_read_message_id;
+}
+
+function Modal({
+  title,
+  onClose,
+  children,
+}: {
+  title: string;
+  onClose: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-sm"
+      role="dialog"
+      aria-modal="true"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div className="w-full max-w-lg overflow-hidden rounded-3xl bg-white shadow-2xl">
+        <div className="flex items-center justify-between border-b border-gray-100 px-6 py-5">
+          <h2 className="text-lg font-semibold">{title}</h2>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-xl p-2 text-gray-500 hover:bg-gray-100"
+            aria-label="Close"
+          >
+            <X size={18} />
+          </button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
 }
 
 export default function ChatPage() {
@@ -83,31 +125,32 @@ export default function ChatPage() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [messagesConversationId, setMessagesConversationId] =
     useState<string | null>(null);
+
   const [search, setSearch] = useState("");
   const [message, setMessage] = useState("");
   const [mobileSidebar, setMobileSidebar] = useState(false);
 
   const [newChatOpen, setNewChatOpen] = useState(false);
   const [userQuery, setUserQuery] = useState("");
-  const [userResultsQuery, setUserResultsQuery] = useState("");
   const [userResults, setUserResults] = useState<PublicUser[]>([]);
   const [searchingUsers, setSearchingUsers] = useState(false);
   const [startingConversation, setStartingConversation] = useState(false);
   const [userSearchError, setUserSearchError] = useState<string | null>(null);
 
+  const [groupCreateOpen, setGroupCreateOpen] = useState(false);
+  const [groupManageOpen, setGroupManageOpen] = useState(false);
+  const [groupTitle, setGroupTitle] = useState("");
+  const [groupQuery, setGroupQuery] = useState("");
+  const [groupResults, setGroupResults] = useState<PublicUser[]>([]);
+  const [selectedUsers, setSelectedUsers] = useState<PublicUser[]>([]);
+  const [groupSaving, setGroupSaving] = useState(false);
+  const [groupError, setGroupError] = useState<string | null>(null);
+  const [memberQuery, setMemberQuery] = useState("");
+  const [memberResults, setMemberResults] = useState<PublicUser[]>([]);
+
   const [loadingConversations, setLoadingConversations] = useState(true);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  const shouldShowUserResults =
-    newChatOpen && userQuery.trim().length >= 2;
-  const visibleMessages =
-    activeId && messagesConversationId === activeId ? messages : [];
-  const loadingMessages = Boolean(activeId && messagesConversationId !== activeId);
-  const visibleUserResults =
-    shouldShowUserResults && userResultsQuery === userQuery.trim()
-      ? userResults
-      : [];
 
   const activeConversation = conversations.find(
     (conversation) => conversation.id === activeId,
@@ -117,13 +160,17 @@ export default function ChatPage() {
     ? getConversationName(activeConversation, currentUser?.id ?? "")
     : "";
 
+  const visibleMessages =
+    activeId && messagesConversationId === activeId ? messages : [];
+
+  const loadingMessages = Boolean(
+    activeId && messagesConversationId !== activeId,
+  );
+
   const filteredConversations = useMemo(
     () =>
       conversations.filter((conversation) =>
-        getConversationName(
-          conversation,
-          currentUser?.id ?? "",
-        )
+        getConversationName(conversation, currentUser?.id ?? "")
           .toLowerCase()
           .includes(search.toLowerCase()),
       ),
@@ -131,214 +178,205 @@ export default function ChatPage() {
   );
 
   const loadConversations = useCallback(async () => {
-  try {
-    const result = await chatApi.getConversations();
-
-    const detailed = await Promise.all(
-      result.conversations.map(async (conversation) => {
-        const detail = await chatApi.getConversation(conversation.id);
-
-        return {
-          ...detail,
-          unread_count: conversation.unread_count ?? 0,
-          last_message_preview:
-            conversation.last_message_preview ?? null,
-          last_message_at: conversation.last_message_at ?? null,
-          last_message_deleted:
-            conversation.last_message_deleted ?? false,
-          updated_at: conversation.updated_at,
-        };
-      }),
-    );
-
-    setConversations(detailed);
-
-    setActiveId((current) => {
-      if (current && detailed.some((item) => item.id === current)) {
-        return current;
-      }
-
-      return detailed[0]?.id ?? null;
-    });
-
-    setError(null);
-  } catch {
-    setError("Couldn't load conversations. Please try again.");
-  } finally {
-    setLoadingConversations(false);
-  }
-}, []);
-
-useEffect(() => {
-  let cancelled = false;
-
-  queueMicrotask(() => {
-    if (!cancelled) {
-      void loadConversations();
-    }
-  });
-
-  return () => {
-    cancelled = true;
-  };
-}, [loadConversations]);
-useEffect(() => {
-  const refreshUnreadCounts = async () => {
     try {
       const result = await chatApi.getConversations();
 
-      setConversations((current) =>
-  current
-    .map((conversation) => {
-      const updated = result.conversations.find(
-        (item) => item.id === conversation.id,
+      const detailed = await Promise.all(
+        result.conversations.map(async (conversation) => {
+          const detail = await chatApi.getConversation(conversation.id);
+          return {
+            ...detail,
+            unread_count: conversation.unread_count ?? 0,
+            last_message_preview: conversation.last_message_preview ?? null,
+            last_message_at: conversation.last_message_at ?? null,
+            last_message_deleted: conversation.last_message_deleted ?? false,
+            updated_at: conversation.updated_at,
+          };
+        }),
       );
 
-      return updated
-        ? {
-            ...conversation,
-            unread_count: updated.unread_count ?? 0,
-            last_message_preview: updated.last_message_preview ?? null,
-            last_message_at: updated.last_message_at ?? null,
-            last_message_deleted: updated.last_message_deleted ?? false,
-            updated_at: updated.updated_at,
-          }
-        : conversation;
-    })
-    .sort(
-      (a, b) =>
-        new Date(b.updated_at).getTime() -
-        new Date(a.updated_at).getTime(),
-    ),
-);
+      setConversations(detailed);
+      setActiveId((current) =>
+        current && detailed.some((item) => item.id === current)
+          ? current
+          : detailed[0]?.id ?? null,
+      );
+      setError(null);
     } catch {
-      // Keep existing unread counts if refresh fails.
+      setError("Couldn't load conversations. Please try again.");
+    } finally {
+      setLoadingConversations(false);
     }
-  };
+  }, []);
 
-  const interval = window.setInterval(
-    () => void refreshUnreadCounts(),
-    3000,
+  useEffect(() => {
+    void loadConversations();
+  }, [loadConversations]);
+// User-level notifications discover conversations that aren't currently open.
+useEffect(() => {
+  const userId = currentUser?.id;
+  const accessToken = useAuthStore.getState().accessToken;
+
+  if (!userId || !accessToken) return;
+
+  let disposed = false;
+
+  const socket = createUserNotificationSocket(
+    accessToken,
+    (event) => {
+      if (disposed) return;
+
+      if (
+        event.type === "inbox.changed" ||
+        event.type === "message.created" ||
+        event.type === "message.forwarded" ||
+        event.type === "conversation.created" ||
+        event.type === "conversation.updated"
+      ) {
+        void loadConversations();
+      }
+    },
   );
 
-  window.addEventListener("focus", refreshUnreadCounts);
-
   return () => {
-    window.clearInterval(interval);
-    window.removeEventListener("focus", refreshUnreadCounts);
+    disposed = true;
+    socket.close();
   };
-}, []);
- useEffect(() => {
-  if (!activeId) {
-    return;
-  }
+}, [currentUser?.id, loadConversations]);
 
-  let cancelled = false;
-  const conversationId = activeId;
+  // Refresh conversations when the user returns to the app.
+  useEffect(() => {
+    const refresh = () => {
+      void loadConversations();
+    };
 
-  async function loadMessages() {
-    try {
-      const result = await chatApi.getMessages(conversationId, 50);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        refresh();
+      }
+    };
 
-      if (cancelled) return;
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
 
-      const ordered = [...result.messages].sort(
-        (a, b) =>
-          new Date(a.created_at).getTime() -
-          new Date(b.created_at).getTime(),
-      );
+    return () => {
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [loadConversations]);
 
-      setMessages(ordered);
-      setMessagesConversationId(conversationId);
-      setError(null);
 
+  // Load messages and mark the latest loaded message read.
+  useEffect(() => {
+    if (!activeId) return;
+
+    let cancelled = false;
+    const conversationId = activeId;
+
+    async function loadMessages() {
       try {
-        await chatApi.markConversationRead(
-          conversationId,
-          ordered.length > 0 ? ordered[ordered.length - 1].id : null,
+        const result = await chatApi.getMessages(conversationId, 50);
+        if (cancelled) return;
+
+        const ordered = [...result.messages].sort(
+          (a, b) =>
+            new Date(a.created_at).getTime() -
+            new Date(b.created_at).getTime(),
         );
 
-        if (!cancelled) {
-          setConversations((current) =>
-            current.map((item) =>
-              item.id === conversationId
-                ? { ...item, unread_count: 0 }
-                : item,
-            ),
+        setMessages(ordered);
+        setMessagesConversationId(conversationId);
+        setError(null);
+
+        try {
+          await chatApi.markConversationRead(
+            conversationId,
+            ordered.length ? ordered[ordered.length - 1].id : null,
           );
+
+          if (!cancelled) {
+            setConversations((current) =>
+              current.map((item) =>
+                item.id === conversationId
+                  ? { ...item, unread_count: 0 }
+                  : item,
+              ),
+            );
+          }
+        } catch {
+          // Don't clear unread badge without server confirmation.
         }
       } catch {
-        // Keep unread badge if the server did not confirm read status.
-      }
-    } catch {
-      if (!cancelled) {
-        setMessages([]);
-        setMessagesConversationId(conversationId);
+        if (!cancelled) {
+          setMessages([]);
+          setMessagesConversationId(conversationId);
           setError("Couldn't load messages for this conversation.");
+        }
       }
     }
-  }
 
-  void loadMessages();
+    void loadMessages();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeId]);
 
-  return () => {
-    cancelled = true;
-  };
-}, [activeId]);
-  // Realtime incoming messages. REST remains the send/persistence path.
+  // Realtime messages and read cursor events.
   useEffect(() => {
     const accessToken = useAuthStore.getState().accessToken;
     if (!activeId || !accessToken) return;
 
     let disposed = false;
+    const conversationId = activeId;
 
-    const socketHandle = createConversationSocket(
-      activeId,
+    const socket = createConversationSocket(
+      conversationId,
       accessToken,
       (event) => {
         if (disposed) return;
 
-if (event.type === "conversation.read" && event.data) {
-  const readEvent = event.data as {
-    conversation_id: string;
-    user_id: string;
-    last_read_at: string;
-    last_read_message_id: string;
-  };
-
-  if (readEvent.conversation_id !== activeId) return;
-
-  setConversations((current) =>
-    current.map((conversation) => {
-      if (conversation.id !== activeId) return conversation;
-
-      return {
-        ...conversation,
-        participants: conversation.participants.map((participant) => {
-          if (participant.user_id !== readEvent.user_id) {
-            return participant;
-          }
-
-          const oldTime = participant.last_read_at
-            ? new Date(participant.last_read_at).getTime()
-            : 0;
-
-          const newTime = new Date(readEvent.last_read_at).getTime();
-
-          if (newTime < oldTime) return participant;
-
-          return {
-            ...participant,
-            last_read_at: readEvent.last_read_at,
-            last_read_message_id: readEvent.last_read_message_id,
+        if (event.type === "conversation.read" && event.data) {
+          const readEvent = event.data as {
+            conversation_id: string;
+            user_id: string;
+            last_read_at: string;
+            last_read_message_id: string;
           };
-        }),
-      };
-    }),
-  );
 
-  return;
-}
+          if (readEvent.conversation_id !== conversationId) return;
+
+          setConversations((current) =>
+            current.map((conversation) =>
+              conversation.id !== conversationId
+                ? conversation
+                : {
+                    ...conversation,
+                    participants: conversation.participants.map((participant) => {
+                      if (participant.user_id !== readEvent.user_id) {
+                        return participant;
+                      }
+
+                      const oldTime = participant.last_read_at
+                        ? new Date(participant.last_read_at).getTime()
+                        : 0;
+                      const newTime = new Date(
+                        readEvent.last_read_at,
+                      ).getTime();
+
+                      if (newTime < oldTime) return participant;
+
+                      return {
+                        ...participant,
+                        last_read_at: readEvent.last_read_at,
+                        last_read_message_id:
+                          readEvent.last_read_message_id,
+                      };
+                    }),
+                  },
+            ),
+          );
+          return;
+        }
 
         const incoming: Message[] =
           event.type === "message.created" && event.data
@@ -348,19 +386,16 @@ if (event.type === "conversation.read" && event.data) {
               ? event.messages
               : [];
 
-        if (incoming.length === 0) return;
-
         const relevant = incoming.filter(
-          (item) => item.conversation_id === activeId,
+          (item) => item.conversation_id === conversationId,
         );
-
-        if (relevant.length === 0) return;
+        if (!relevant.length) return;
 
         setMessages((current) => {
           const byId = new Map(current.map((item) => [item.id, item]));
-          for (const item of relevant) {
+          relevant.forEach((item) => {
             if (item?.id) byId.set(item.id, item);
-          }
+          });
           return [...byId.values()].sort(
             (a, b) =>
               new Date(a.created_at).getTime() -
@@ -368,10 +403,11 @@ if (event.type === "conversation.read" && event.data) {
           );
         });
 
-        // Only advance the read cursor for incoming messages while this tab
-        // is visible and focused on the active conversation.
-        if (document.visibilityState === "visible" &&
-            document.hasFocus() && currentUser?.id) {
+        if (
+          document.visibilityState === "visible" &&
+          document.hasFocus() &&
+          currentUser?.id
+        ) {
           const newestIncoming = [...relevant]
             .filter((item) => item.sender_id !== currentUser.id)
             .sort(
@@ -383,118 +419,104 @@ if (event.type === "conversation.read" && event.data) {
 
           if (newestIncoming) {
             void chatApi
-              .markConversationRead(activeId, newestIncoming.id)
+              .markConversationRead(conversationId, newestIncoming.id)
               .then(() => {
                 if (disposed) return;
                 setConversations((current) =>
                   current.map((conversation) =>
-                    conversation.id === activeId
+                    conversation.id === conversationId
                       ? { ...conversation, unread_count: 0 }
                       : conversation,
                   ),
                 );
               })
-              .catch(() => {
-                // Keep the server-derived unread count if marking read fails.
-              });
+              .catch(() => {});
           }
         }
 
-        const newestTime = relevant.reduce(
-          (latest, item) =>
-            Math.max(latest, new Date(item.created_at).getTime()),
-          0,
+        const newestTime = Math.max(
+          ...relevant.map((item) => new Date(item.created_at).getTime()),
         );
 
-        if (newestTime > 0) {
-          setConversations((current) =>
-            current
-              .map((conversation) =>
-                conversation.id === activeId
-                  ? {
-                      ...conversation,
-                      updated_at: new Date(
-                        Math.max(
-                          new Date(conversation.updated_at).getTime(),
-                          newestTime,
-                        ),
-                      ).toISOString(),
-                    }
-                  : conversation,
-              )
-              .sort(
-                (a, b) =>
-                  new Date(b.updated_at).getTime() -
-                  new Date(a.updated_at).getTime(),
-              ),
-          );
-        }
+        setConversations((current) =>
+          current
+            .map((conversation) =>
+              conversation.id === conversationId
+                ? {
+                    ...conversation,
+                    updated_at: new Date(
+                      Math.max(
+                        new Date(conversation.updated_at).getTime(),
+                        newestTime,
+                      ),
+                    ).toISOString(),
+                  }
+                : conversation,
+            )
+            .sort(
+              (a, b) =>
+                new Date(b.updated_at).getTime() -
+                new Date(a.updated_at).getTime(),
+            ),
+        );
       },
     );
 
     return () => {
       disposed = true;
-      socketHandle.close();
+      socket.close();
     };
-}, [activeId, currentUser?.id]);
+  }, [activeId, currentUser?.id]);
+
+  // Debounced new-direct-chat user search.
   useEffect(() => {
-  const query = userQuery.trim();
-
-  if (!newChatOpen || query.length < 2) {
-    return;
-  }
-
-  let cancelled = false;
-
-  const timeoutId = window.setTimeout(async () => {
-    setSearchingUsers(true);
-    setUserSearchError(null);
-    try {
-      const result = await chatApi.searchUsers(query);
-
-      if (!cancelled) {
-        setUserResultsQuery(query);
-        setUserResults(
-          result.users.filter((user) => user.id !== currentUser?.id),
-        );
-      }
-    } catch {
-      if (!cancelled) {
-        setUserResultsQuery(query);
-        setUserResults([]);
-        setUserSearchError("Couldn't search users. Please try again.");
-      }
-    } finally {
-      if (!cancelled) {
-        setSearchingUsers(false);
-      }
+    const query = userQuery.trim();
+    if (!newChatOpen || query.length < 2) {
+      setUserResults([]);
+      return;
     }
-  }, 350);
 
-  return () => {
-    cancelled = true;
-    window.clearTimeout(timeoutId);
-  };
-}, [userQuery, newChatOpen, currentUser?.id]);
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setSearchingUsers(true);
+      setUserSearchError(null);
+      try {
+        const result = await chatApi.searchUsers(query);
+        if (!cancelled) {
+          setUserResults(
+            result.users.filter((user) => user.id !== currentUser?.id),
+          );
+        }
+      } catch {
+        if (!cancelled) {
+          setUserResults([]);
+          setUserSearchError("Couldn't search users.");
+        }
+      } finally {
+        if (!cancelled) setSearchingUsers(false);
+      }
+    }, 300);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [userQuery, newChatOpen, currentUser?.id]);
+
   async function startDirectChat(user: PublicUser) {
     if (startingConversation) return;
-
     setStartingConversation(true);
     setUserSearchError(null);
-    setError(null);
 
     try {
       const created = await chatApi.createDirectConversation(user.id);
-      // Fetch the canonical detail response (participants included).
       const detail = await chatApi.getConversation(created.id);
 
-      setConversations((current) => {
-        const exists = current.some((item) => item.id === detail.id);
-        const updated = exists
+      setConversations((current) =>
+        current.some((item) => item.id === detail.id)
           ? current.map((item) => (item.id === detail.id ? detail : item))
-          : [detail, ...current];
-        return updated;
-      });
+          : [detail, ...current],
+      );
 
       setActiveId(detail.id);
       setMobileSidebar(false);
@@ -502,25 +524,154 @@ if (event.type === "conversation.read" && event.data) {
       setUserQuery("");
       setUserResults([]);
     } catch {
-      setUserSearchError("Couldn't start this conversation. Please try again.");
+      setUserSearchError("Couldn't start this conversation.");
     } finally {
       setStartingConversation(false);
     }
   }
 
-  function selectConversation(id: string) {
-    setActiveId(id);
-    setMobileSidebar(false);
-    setError(null);
+  async function searchGroupUsers(query: string) {
+    setGroupQuery(query);
+    if (query.trim().length < 2) {
+      setGroupResults([]);
+      return;
+    }
+
+    try {
+      const result = await chatApi.searchUsers(query.trim());
+      setGroupResults(
+        result.users.filter(
+          (user) =>
+            user.id !== currentUser?.id &&
+            !selectedUsers.some((selected) => selected.id === user.id),
+        ),
+      );
+    } catch {
+      setGroupResults([]);
+    }
+  }
+
+  async function createGroup() {
+    const title = groupTitle.trim();
+    if (!title || selectedUsers.length === 0) {
+      setGroupError("Enter a group name and select at least one member.");
+      return;
+    }
+
+    setGroupSaving(true);
+    setGroupError(null);
+
+    try {
+      const created = await chatApi.createGroupConversation(
+        title,
+        selectedUsers.map((user) => user.id),
+      );
+      const detail = await chatApi.getConversation(created.id);
+
+      setConversations((current) => [detail, ...current]);
+      setActiveId(detail.id);
+      setGroupCreateOpen(false);
+      setGroupTitle("");
+      setSelectedUsers([]);
+      setGroupResults([]);
+      setGroupQuery("");
+    } catch {
+      setGroupError("Couldn't create the group. Please try again.");
+    } finally {
+      setGroupSaving(false);
+    }
+  }
+
+  async function renameGroup() {
+    if (!activeConversation) return;
+    const nextTitle = window.prompt(
+      "Enter the new group name",
+      activeConversation.title ?? "",
+    );
+    if (nextTitle === null || !nextTitle.trim()) return;
+
+    setGroupSaving(true);
+    try {
+      await chatApi.updateGroupTitle(
+        activeConversation.id,
+        nextTitle.trim(),
+      );
+      const updated = await chatApi.getConversation(activeConversation.id);
+      setConversations((current) =>
+        current.map((item) => (item.id === updated.id ? updated : item)),
+      );
+    } catch {
+      setError("Couldn't rename the group.");
+    } finally {
+      setGroupSaving(false);
+    }
+  }
+
+  async function addGroupMember(user: PublicUser) {
+    if (!activeConversation) return;
+    setGroupSaving(true);
+    try {
+      await chatApi.addParticipant(activeConversation.id, user.id);
+      const updated = await chatApi.getConversation(activeConversation.id);
+      setConversations((current) =>
+        current.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      setMemberQuery("");
+      setMemberResults([]);
+    } catch {
+      setGroupError("Couldn't add this member. Check your permissions.");
+    } finally {
+      setGroupSaving(false);
+    }
+  }
+
+  async function removeGroupMember(userId: string) {
+    if (!activeConversation) return;
+    if (!window.confirm("Remove this participant from the group?")) return;
+
+    setGroupSaving(true);
+    try {
+      await chatApi.removeParticipant(activeConversation.id, userId);
+      const updated = await chatApi.getConversation(activeConversation.id);
+      setConversations((current) =>
+        current.map((item) => (item.id === updated.id ? updated : item)),
+      );
+    } catch {
+      setGroupError("Couldn't remove this participant.");
+    } finally {
+      setGroupSaving(false);
+    }
+  }
+
+  async function searchMembers(query: string) {
+    setMemberQuery(query);
+    if (query.trim().length < 2 || !activeConversation) {
+      setMemberResults([]);
+      return;
+    }
+
+    try {
+      const result = await chatApi.searchUsers(query.trim());
+      setMemberResults(
+        result.users.filter(
+          (user) =>
+            user.id !== currentUser?.id &&
+            !activeConversation.participants.some(
+              (participant) => participant.user_id === user.id,
+            ),
+        ),
+      );
+    } catch {
+      setMemberResults([]);
+    }
   }
 
   async function sendMessage() {
     const content = message.trim();
-
     if (!content || !activeId || sending) return;
 
     if (!currentUser?.id) {
-      setError("Your user session is unavailable. Please sign in again.");
+      setError("Your session is unavailable. Please sign in again.");
       return;
     }
 
@@ -536,19 +687,16 @@ if (event.type === "conversation.read" && event.data) {
 
       if (activeId === conversationId) {
         setMessagesConversationId(conversationId);
-        setMessages((current) => {
-          if (current.some((item) => item.id === created.id)) {
-            return current;
-          }
-
-          return [...current, created].sort(
-            (a, b) =>
-              new Date(a.created_at).getTime() -
-              new Date(b.created_at).getTime(),
-          );
-        });
+        setMessages((current) =>
+          current.some((item) => item.id === created.id)
+            ? current
+            : [...current, created].sort(
+                (a, b) =>
+                  new Date(a.created_at).getTime() -
+                  new Date(b.created_at).getTime(),
+              ),
+        );
       }
-
       setMessage("");
     } catch {
       setError("Message couldn't be sent. Please retry.");
@@ -556,6 +704,19 @@ if (event.type === "conversation.read" && event.data) {
       setSending(false);
     }
   }
+
+  function selectConversation(id: string) {
+    setActiveId(id);
+    setMobileSidebar(false);
+    setError(null);
+  }
+
+  const isGroupAdmin =
+    activeConversation?.participants.some(
+      (participant) =>
+        participant.user_id === currentUser?.id &&
+        participant.role === "admin",
+    ) ?? false;
 
   return (
     <main className="h-dvh min-h-[560px] bg-[#f6f7f9] p-0 md:p-5">
@@ -578,10 +739,11 @@ if (event.type === "conversation.read" && event.data) {
               </div>
             </div>
             <button
+              type="button"
               onClick={() => {
-  setLoadingConversations(true);
-  void loadConversations();
-}}
+                setLoadingConversations(true);
+                void loadConversations();
+              }}
               className="rounded-xl p-2 text-gray-500 hover:bg-gray-100"
               aria-label="Refresh conversations"
             >
@@ -596,13 +758,10 @@ if (event.type === "conversation.read" && event.data) {
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
                 placeholder="Search conversations"
-                className="w-full bg-transparent text-sm outline-none placeholder:text-gray-400"
+                className="w-full bg-transparent text-sm outline-none"
               />
               {search && (
-                <button
-                  onClick={() => setSearch("")}
-                  aria-label="Clear search"
-                >
+                <button type="button" onClick={() => setSearch("")}>
                   <X size={15} />
                 </button>
               )}
@@ -619,25 +778,32 @@ if (event.type === "conversation.read" && event.data) {
               </span>
               <button
                 type="button"
-                onClick={() => {
-                  setNewChatOpen(true);
-                  setUserQuery("");
-                  setUserResults([]);
-                  setUserSearchError(null);
-                }}
+                onClick={() => setNewChatOpen(true)}
+                title="New direct chat"
                 aria-label="Start a new chat"
-                title="New chat"
-                className="flex h-8 w-8 items-center justify-center rounded-xl bg-black text-white transition hover:bg-gray-800"
+                className="flex h-8 w-8 items-center justify-center rounded-xl bg-black text-white"
               >
                 <Plus size={17} />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setGroupCreateOpen(true);
+                  setGroupError(null);
+                }}
+                title="Create group"
+                aria-label="Create group"
+                className="flex h-8 w-8 items-center justify-center rounded-xl bg-violet-600 text-white"
+              >
+                <Users size={17} />
               </button>
             </div>
           </div>
 
           <div className="mt-3 flex-1 overflow-y-auto px-3">
             {loadingConversations && (
-              <p className="px-4 py-8 text-center text-sm text-gray-400">
-                Loading conversationsâ€¦
+              <p className="py-8 text-center text-sm text-gray-400">
+                Loading conversations…
               </p>
             )}
 
@@ -647,32 +813,16 @@ if (event.type === "conversation.read" && event.data) {
                   conversation,
                   currentUser?.id ?? "",
                 );
+                const preview = conversation.last_message_deleted
+                  ? "This message was deleted"
+                  : conversation.last_message_preview?.trim() || "";
 
-const lastUpdated = formatTime(
-  conversation.last_message_at ?? conversation.updated_at,
-);
-
-const latestPreview = conversation.last_message_deleted
-  ? "This message was deleted"
-  : conversation.last_message_preview?.trim() || "";
-
-const inboxPreview =
-  conversation.unread_count === 1
-    ? latestPreview || "1 new message"
-    : conversation.unread_count >= 2 &&
-        conversation.unread_count <= 4
-      ? `${conversation.unread_count} new messages`
-      : conversation.unread_count > 4
-        ? "4+ new messages"
-        : latestPreview ||
-          (conversation.type === "group"
-            ? "Group conversation"
-            : "Direct conversation");
                 return (
                   <button
                     key={conversation.id}
+                    type="button"
                     onClick={() => selectConversation(conversation.id)}
-                    className={`mb-1 flex w-full items-center gap-3 rounded-2xl p-3 text-left transition ${
+                    className={`mb-1 flex w-full items-center gap-3 rounded-2xl p-3 text-left ${
                       activeId === conversation.id
                         ? "bg-gray-100"
                         : "hover:bg-gray-50"
@@ -681,25 +831,34 @@ const inboxPreview =
                     <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-violet-100 text-sm font-semibold text-violet-700">
                       {getInitials(name) || <Users size={18} />}
                     </div>
-
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
                         <span className="truncate text-sm font-semibold text-gray-800">
                           {name}
                         </span>
                         <span className="shrink-0 text-[11px] text-gray-400">
-  {lastUpdated}
-</span>
+                          {formatTime(
+                            conversation.last_message_at ??
+                              conversation.updated_at,
+                          )}
+                        </span>
                       </div>
                       <p
-  className={`mt-1 truncate text-xs ${
-    conversation.unread_count > 0
-      ? "font-semibold text-gray-800"
-      : "text-gray-500"
-  }`}
->
-  {inboxPreview}
-</p>
+                        className={`mt-1 truncate text-xs ${
+                          conversation.unread_count > 0
+                            ? "font-semibold text-gray-800"
+                            : "text-gray-500"
+                        }`}
+                      >
+                        {conversation.unread_count > 0
+                          ? `${conversation.unread_count} new message${
+                              conversation.unread_count === 1 ? "" : "s"
+                            }`
+                          : preview ||
+                            (conversation.type === "group"
+                              ? "Group conversation"
+                              : "Direct conversation")}
+                      </p>
                     </div>
                   </button>
                 );
@@ -707,9 +866,7 @@ const inboxPreview =
 
             {!loadingConversations && filteredConversations.length === 0 && (
               <p className="px-4 py-8 text-center text-sm text-gray-400">
-                {search
-                  ? "No conversations found"
-                  : "No conversations yet"}
+                {search ? "No conversations found" : "No conversations yet"}
               </p>
             )}
           </div>
@@ -719,13 +876,12 @@ const inboxPreview =
               <div className="flex h-10 w-10 items-center justify-center rounded-full bg-gray-900 text-sm font-semibold text-white">
                 {getInitials(currentUser?.username ?? "You")}
               </div>
-              <div className="flex-1 min-w-0">
+              <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-semibold">
                   {currentUser?.username ?? "Your profile"}
                 </p>
                 <p className="text-xs text-gray-400">Signed in</p>
               </div>
-              <MoreHorizontal size={20} className="text-gray-400" />
             </div>
           </div>
         </aside>
@@ -736,36 +892,41 @@ const inboxPreview =
               <header className="flex h-[86px] shrink-0 items-center justify-between border-b border-gray-100 px-4 md:px-8">
                 <div className="flex min-w-0 items-center gap-3">
                   <button
+                    type="button"
                     onClick={() => setMobileSidebar(true)}
                     className="rounded-xl p-2 hover:bg-gray-100 md:hidden"
                     aria-label="Show conversations"
                   >
                     <ArrowLeft size={19} />
                   </button>
-
                   <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-violet-100 text-sm font-semibold text-violet-700">
                     {getInitials(activeName)}
                   </div>
-
                   <div className="min-w-0">
                     <h2 className="truncate text-sm font-semibold text-gray-900">
                       {activeName}
                     </h2>
                     <p className="mt-1 text-xs text-gray-400">
                       {activeConversation.type === "group"
-                        ? "Group conversation"
+                        ? `${activeConversation.participants.length} participants`
                         : "Direct conversation"}
                     </p>
                   </div>
                 </div>
 
-                <button
-                  onClick={() => setMobileSidebar(true)}
-                  className="rounded-xl p-2 text-gray-500 hover:bg-gray-100 md:hidden"
-                  aria-label="Conversations"
-                >
-                  <Users size={19} />
-                </button>
+                {activeConversation.type === "group" && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGroupManageOpen(true);
+                      setGroupError(null);
+                    }}
+                    className="flex items-center gap-2 rounded-xl border border-gray-200 px-3 py-2 text-sm hover:bg-gray-50"
+                  >
+                    <Settings size={16} />
+                    <span className="hidden sm:inline">Manage group</span>
+                  </button>
+                )}
               </header>
 
               <div className="flex flex-1 flex-col overflow-y-auto bg-[#fcfcfd] px-4 py-6 md:px-10">
@@ -775,7 +936,7 @@ const inboxPreview =
 
                 {loadingMessages && (
                   <p className="py-8 text-center text-sm text-gray-400">
-                    Loading messagesâ€¦
+                    Loading messages…
                   </p>
                 )}
 
@@ -785,8 +946,14 @@ const inboxPreview =
                   </p>
                 )}
 
-               {visibleMessages.map((msg) => {
+                {visibleMessages.map((msg) => {
                   const mine = msg.sender_id === currentUser?.id;
+                  const recipient = activeConversation.participants.find(
+                    (participant) =>
+                      participant.user_id !== currentUser?.id,
+                  );
+                  const seen =
+                    mine && recipient ? hasReadMessage(msg, recipient) : false;
 
                   return (
                     <div
@@ -807,30 +974,17 @@ const inboxPreview =
                             ? "This message was deleted."
                             : msg.content}
                         </p>
-
                         <div className="mt-2 flex items-center justify-end gap-1 text-[10px] text-gray-400">
                           {formatTime(msg.created_at)}
-
-{mine && activeConversation.type === "direct" && (() => {
-  const recipient = activeConversation.participants.find(
-    (participant) => participant.user_id !== currentUser?.id,
-  );
-
-  const seen = recipient
-    ? hasReadMessage(msg, recipient)
-    : false;
-
-  return (
-    <span
-      title={seen ? "Seen" : "Sent"}
-      aria-label={seen ? "Seen" : "Sent"}
-      className={seen ? "text-blue-400" : "text-gray-400"}
-    >
-      <CheckCheck size={13} />
-    </span>
-  );
-})()}
-
+                          {mine && activeConversation.type === "direct" && (
+                            <span
+                              title={seen ? "Seen" : "Sent"}
+                              aria-label={seen ? "Seen" : "Sent"}
+                              className={seen ? "text-blue-400" : "text-gray-400"}
+                            >
+                              <CheckCheck size={13} />
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -839,7 +993,7 @@ const inboxPreview =
               </div>
 
               <footer className="shrink-0 border-t border-gray-100 bg-white px-4 py-4 md:px-8 md:py-5">
-                <div className="mx-auto flex max-w-4xl items-end gap-2 rounded-2xl border border-gray-200 bg-white p-2 shadow-sm focus-within:border-gray-400">
+                <div className="mx-auto flex max-w-4xl items-end gap-2 rounded-2xl border border-gray-200 bg-white p-2 shadow-sm">
                   <textarea
                     value={message}
                     onChange={(event) => setMessage(event.target.value)}
@@ -851,23 +1005,22 @@ const inboxPreview =
                     }}
                     rows={1}
                     placeholder="Write a message..."
-                    className="max-h-32 min-h-10 flex-1 resize-y bg-transparent px-2 py-2 text-sm outline-none placeholder:text-gray-400"
+                    className="max-h-32 min-h-10 flex-1 resize-y bg-transparent px-2 py-2 text-sm outline-none"
                   />
-
                   <button
+                    type="button"
                     onClick={() => void sendMessage()}
                     disabled={!message.trim() || sending}
-                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-black text-white transition hover:bg-gray-800 disabled:cursor-not-allowed disabled:bg-gray-200 disabled:text-gray-400"
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-black text-white disabled:bg-gray-200 disabled:text-gray-400"
                     aria-label="Send message"
                   >
                     <Send size={17} />
                   </button>
                 </div>
-
                 <p className="mt-3 text-center text-[10px] text-gray-400">
                   {sending
-                    ? "Sendingâ€¦"
-                    : "Press Enter to send Â· Shift + Enter for a new line"}
+                    ? "Sending…"
+                    : "Press Enter to send · Shift + Enter for a new line"}
                 </p>
               </footer>
             </>
@@ -883,7 +1036,7 @@ const inboxPreview =
                 </h2>
                 <p className="mt-2 text-sm text-gray-400">
                   {loadingConversations
-                    ? "Loading your conversationsâ€¦"
+                    ? "Loading your conversations…"
                     : "Select a conversation to start chatting."}
                 </p>
               </div>
@@ -898,126 +1051,221 @@ const inboxPreview =
         </section>
       </div>
 
+      {/* New direct conversation */}
       {newChatOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-sm"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="new-chat-title"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget && !startingConversation) {
-              setNewChatOpen(false);
-            }
-          }}
-        >
-          <div className="w-full max-w-md overflow-hidden rounded-3xl bg-white shadow-2xl">
-            <div className="flex items-center justify-between border-b border-gray-100 px-6 py-5">
-              <div>
-                <h2 id="new-chat-title" className="text-lg font-semibold text-gray-900">
-                  New conversation
-                </h2>
-                <p className="mt-1 text-sm text-gray-400">
-                  Search for someone by username or email.
+        <Modal title="New conversation" onClose={() => setNewChatOpen(false)}>
+          <div className="p-5">
+            <input
+              autoFocus
+              value={userQuery}
+              onChange={(event) => setUserQuery(event.target.value)}
+              placeholder="Search username"
+              className="w-full rounded-xl border border-gray-200 px-4 py-3 text-sm outline-none focus:border-gray-400"
+            />
+            <div className="mt-4 max-h-72 overflow-y-auto">
+              {searchingUsers && (
+                <p className="py-5 text-center text-sm text-gray-400">
+                  Searching…
                 </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => !startingConversation && setNewChatOpen(false)}
-                aria-label="Close new chat"
-                className="rounded-xl p-2 text-gray-500 hover:bg-gray-100"
-                disabled={startingConversation}
-              >
-                <X size={18} />
-              </button>
-            </div>
-
-            <div className="p-5">
-              <div className="flex items-center gap-3 rounded-2xl border border-gray-200 px-4 py-3 focus-within:border-gray-400">
-                <Search size={17} className="shrink-0 text-gray-400" />
-                <input
-                  autoFocus
-                  value={userQuery}
-                  onChange={(event) => setUserQuery(event.target.value)}
-                  placeholder="Enter username or exact email"
-                  className="w-full bg-transparent text-sm outline-none placeholder:text-gray-400"
-                />
-                {userQuery && (
-                  <button
-                    type="button"
-                    onClick={() => setUserQuery("")}
-                    aria-label="Clear user search"
-                    className="text-gray-400 hover:text-gray-700"
-                  >
-                    <X size={15} />
-                  </button>
-                )}
-              </div>
-
-              <div className="mt-4 max-h-72 overflow-y-auto">
-                {userQuery.trim().length < 2 && (
-                  <p className="py-8 text-center text-sm text-gray-400">
-                    Type at least 2 characters to search.
-                  </p>
-                )}
-
-                {searchingUsers && (
-                  <div className="flex items-center justify-center gap-2 py-8 text-sm text-gray-400">
-                    <Loader2 size={16} className="animate-spin" />
-                    Searching usersâ€¦
+              )}
+              {userSearchError && (
+                <p className="py-4 text-center text-sm text-red-500">
+                  {userSearchError}
+                </p>
+              )}
+              {userResults.map((user) => (
+                <button
+                  key={user.id}
+                  type="button"
+                  disabled={startingConversation}
+                  onClick={() => void startDirectChat(user)}
+                  className="flex w-full items-center gap-3 rounded-xl p-3 text-left hover:bg-gray-50"
+                >
+                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-violet-100 font-semibold text-violet-700">
+                    {getInitials(user.username)}
                   </div>
-                )}
-
-                {!searchingUsers && userSearchError && (
-                  <p className="py-6 text-center text-sm text-red-500">
-                    {userSearchError}
-                  </p>
-                )}
-
-                {!searchingUsers &&
-                  !userSearchError &&
-                  userQuery.trim().length >= 2 &&
-                  visibleUserResults.length === 0 && (
-                    <p className="py-8 text-center text-sm text-gray-400">
-                      No matching users found.
-                    </p>
+                  <span className="flex-1 text-sm font-medium">
+                    {user.username}
+                  </span>
+                  {startingConversation ? (
+                    <Loader2 size={16} className="animate-spin" />
+                  ) : (
+                    <MessageCircle size={16} />
                   )}
+                </button>
+              ))}
+            </div>
+          </div>
+        </Modal>
+      )}
 
-{visibleUserResults.map((user) => (
+      {/* Create group */}
+      {groupCreateOpen && (
+        <Modal
+          title="Create a group"
+          onClose={() => !groupSaving && setGroupCreateOpen(false)}
+        >
+          <div className="space-y-4 p-5">
+            <input
+              value={groupTitle}
+              onChange={(event) => setGroupTitle(event.target.value)}
+              maxLength={150}
+              placeholder="Group name"
+              className="w-full rounded-xl border border-gray-200 px-4 py-3 text-sm outline-none focus:border-gray-400"
+            />
+            <input
+              value={groupQuery}
+              onChange={(event) => void searchGroupUsers(event.target.value)}
+              placeholder="Search people to add"
+              className="w-full rounded-xl border border-gray-200 px-4 py-3 text-sm outline-none focus:border-gray-400"
+            />
+
+            {selectedUsers.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {selectedUsers.map((user) => (
                   <button
                     key={user.id}
                     type="button"
-                    onClick={() => void startDirectChat(user)}
-                    disabled={startingConversation}
-                    className="flex w-full items-center gap-3 rounded-2xl p-3 text-left transition hover:bg-gray-50 disabled:opacity-60"
+                    onClick={() =>
+                      setSelectedUsers((current) =>
+                        current.filter((item) => item.id !== user.id),
+                      )
+                    }
+                    className="rounded-full bg-violet-100 px-3 py-1.5 text-xs text-violet-700"
                   >
-                    <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-violet-100 text-sm font-semibold text-violet-700">
-                      {getInitials(user.username)}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-semibold text-gray-800">
-                        {user.username}
-                      </p>
-                      <p className="mt-1 text-xs text-gray-400">
-                        Start a direct conversation
-                      </p>
-                    </div>
-                    {startingConversation ? (
-                      <Loader2 size={16} className="animate-spin text-gray-400" />
-                    ) : (
-                      <MessageCircle size={17} className="text-gray-400" />
-                    )}
+                    {user.username} ×
                   </button>
                 ))}
               </div>
+            )}
 
-              {startingConversation && (
-                <p className="mt-3 text-center text-xs text-gray-400">
-                  Opening conversationâ€¦
-                </p>
-              )}
+            <div className="max-h-52 overflow-y-auto">
+              {groupResults.map((user) => (
+                <button
+                  key={user.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedUsers((current) => [...current, user]);
+                    setGroupResults((current) =>
+                      current.filter((item) => item.id !== user.id),
+                    );
+                  }}
+                  className="flex w-full items-center gap-3 rounded-xl p-3 text-left hover:bg-gray-50"
+                >
+                  <Users size={17} className="text-gray-400" />
+                  <span className="flex-1 text-sm">{user.username}</span>
+                  <Plus size={16} />
+                </button>
+              ))}
             </div>
+
+            {groupError && (
+              <p className="text-sm text-red-500">{groupError}</p>
+            )}
+
+            <button
+              type="button"
+              disabled={groupSaving}
+              onClick={() => void createGroup()}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-black px-4 py-3 text-sm font-semibold text-white disabled:opacity-50"
+            >
+              {groupSaving && <Loader2 size={16} className="animate-spin" />}
+              Create group
+            </button>
           </div>
-        </div>
+        </Modal>
+      )}
+
+      {/* Manage group */}
+      {groupManageOpen && activeConversation?.type === "group" && (
+        <Modal
+          title="Group management"
+          onClose={() => setGroupManageOpen(false)}
+        >
+          <div className="space-y-4 p-5">
+            {isGroupAdmin && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void renameGroup()}
+                  className="flex w-full items-center gap-3 rounded-xl border border-gray-200 p-3 text-sm hover:bg-gray-50"
+                >
+                  <Pencil size={16} />
+                  Rename group
+                </button>
+
+                <div className="flex gap-2">
+                  <input
+                    value={memberQuery}
+                    onChange={(event) => void searchMembers(event.target.value)}
+                    placeholder="Search users to add"
+                    className="min-w-0 flex-1 rounded-xl border border-gray-200 px-3 py-2 text-sm outline-none"
+                  />
+                  <UserPlus size={18} className="mt-3 text-gray-400" />
+                </div>
+
+                {memberResults.map((user) => (
+                  <button
+                    key={user.id}
+                    type="button"
+                    disabled={groupSaving}
+                    onClick={() => void addGroupMember(user)}
+                    className="flex w-full items-center justify-between rounded-xl p-3 text-sm hover:bg-gray-50"
+                  >
+                    {user.username}
+                    <Plus size={16} />
+                  </button>
+                ))}
+              </>
+            )}
+
+            <h3 className="pt-2 text-xs font-semibold uppercase tracking-wider text-gray-400">
+              Participants ({activeConversation.participants.length})
+            </h3>
+
+            {activeConversation.participants.map((participant) => (
+              <div
+                key={participant.user_id}
+                className="flex items-center gap-3 rounded-xl p-3"
+              >
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-violet-100 text-xs font-semibold text-violet-700">
+                  {getInitials(participant.username)}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-medium">
+                    {participant.username}
+                    {participant.user_id === currentUser?.id ? " (you)" : ""}
+                  </p>
+                  <p className="text-xs text-gray-400">{participant.role}</p>
+                </div>
+
+                {isGroupAdmin &&
+                  participant.user_id !== currentUser?.id && (
+                    <button
+                      type="button"
+                      disabled={groupSaving}
+                      onClick={() =>
+                        void removeGroupMember(participant.user_id)
+                      }
+                      aria-label={`Remove ${participant.username}`}
+                      className="rounded-lg p-2 text-red-500 hover:bg-red-50"
+                    >
+                      <UserMinus size={16} />
+                    </button>
+                  )}
+              </div>
+            ))}
+
+            {groupError && (
+              <p className="text-sm text-red-500">{groupError}</p>
+            )}
+            {groupSaving && (
+              <p className="text-center text-xs text-gray-400">
+                Updating group…
+              </p>
+            )}
+          </div>
+        </Modal>
       )}
     </main>
   );
