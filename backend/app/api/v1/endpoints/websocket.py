@@ -281,7 +281,8 @@ async def conversation_websocket(
         await manager.connect(
             conversation_id,
             websocket,
-	    accept=False,
+            user_id=authenticated_user_id,
+            accept=False,
         )
         connected = True
 

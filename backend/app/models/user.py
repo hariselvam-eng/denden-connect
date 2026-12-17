@@ -79,6 +79,7 @@ class User(Base):
 
     memberships: Mapped[list["ConversationParticipant"]] = relationship(
         back_populates="user",
+        foreign_keys="[ConversationParticipant.user_id]",
         cascade="all, delete-orphan",
     )
 

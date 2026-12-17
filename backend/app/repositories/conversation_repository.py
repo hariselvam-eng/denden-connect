@@ -82,6 +82,11 @@ async def list_user_conversations(
             Message.conversation_id == Conversation.id,
             Message.sender_id != user_id,
             Message.deleted_at.is_(None),
+            Message.created_at >= membership.joined_at,
+            or_(
+                membership.removed_at.is_(None),
+                Message.created_at <= membership.removed_at,
+            ),
             or_(
                 and_(
                     membership.last_read_message_id.is_not(None),
@@ -107,7 +112,14 @@ async def list_user_conversations(
     )
     latest_message = (
         select(Message)
-        .where(Message.conversation_id == Conversation.id)
+        .where(
+            Message.conversation_id == Conversation.id,
+            Message.created_at >= membership.joined_at,
+            or_(
+                membership.removed_at.is_(None),
+                Message.created_at <= membership.removed_at,
+            ),
+        )
         .order_by(Message.created_at.desc(), Message.id.desc())
         .limit(1)
         .correlate(Conversation)
@@ -115,7 +127,14 @@ async def list_user_conversations(
     )
     last_message_preview = (
         select(Message.content)
-        .where(Message.conversation_id == Conversation.id)
+        .where(
+            Message.conversation_id == Conversation.id,
+            Message.created_at >= membership.joined_at,
+            or_(
+                membership.removed_at.is_(None),
+                Message.created_at <= membership.removed_at,
+            ),
+        )
         .order_by(Message.created_at.desc(), Message.id.desc())
         .limit(1)
         .correlate(Conversation)
@@ -124,7 +143,14 @@ async def list_user_conversations(
 
     last_message_at = (
         select(Message.created_at)
-        .where(Message.conversation_id == Conversation.id)
+        .where(
+            Message.conversation_id == Conversation.id,
+            Message.created_at >= membership.joined_at,
+            or_(
+                membership.removed_at.is_(None),
+                Message.created_at <= membership.removed_at,
+            ),
+        )
         .order_by(Message.created_at.desc(), Message.id.desc())
         .limit(1)
         .correlate(Conversation)
@@ -133,7 +159,14 @@ async def list_user_conversations(
 
     last_message_deleted = (
         select(Message.deleted_at.is_not(None))
-        .where(Message.conversation_id == Conversation.id)
+        .where(
+            Message.conversation_id == Conversation.id,
+            Message.created_at >= membership.joined_at,
+            or_(
+                membership.removed_at.is_(None),
+                Message.created_at <= membership.removed_at,
+            ),
+        )
         .order_by(Message.created_at.desc(), Message.id.desc())
         .limit(1)
         .correlate(Conversation)
@@ -142,6 +175,7 @@ async def list_user_conversations(
     statement = (
             select(
         Conversation,
+        membership.removed_at.label("membership_removed_at"),
         unread_count.label("unread_count"),
         last_message_preview.label("last_message_preview"),
         last_message_at.label("last_message_at"),
@@ -164,7 +198,9 @@ async def list_user_conversations(
     result = await session.execute(statement)
 
     conversations = []
-    for conversation, unread, preview, message_at, deleted in result.all():
+    for conversation, membership_removed_at, unread, preview, message_at, deleted in result.all():
+        conversation.is_removed = membership_removed_at is not None
+        conversation.removed_at = membership_removed_at
         conversation.unread_count = int(unread or 0)
         conversation.last_message_preview = preview
         conversation.last_message_at = message_at
@@ -190,7 +226,9 @@ async def has_shared_conversation(
         )
         .where(
             first.user_id == user_one,
+            first.removed_at.is_(None),
             second.user_id == user_two,
+            second.removed_at.is_(None),
         )
         .limit(1)
     )
@@ -205,7 +243,10 @@ async def list_user_conversation_ids(
 ) -> list[UUID]:
     statement = (
         select(ConversationParticipant.conversation_id)
-        .where(ConversationParticipant.user_id == user_id)
+        .where(
+            ConversationParticipant.user_id == user_id,
+            ConversationParticipant.removed_at.is_(None),
+        )
     )
 
     result = await session.execute(statement)

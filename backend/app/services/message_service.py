@@ -89,7 +89,8 @@ async def send_message(
             )
             recipient_result = await session.execute(
                 select(ConversationParticipant.user_id).where(
-                    ConversationParticipant.conversation_id == conversation_id
+                    ConversationParticipant.conversation_id == conversation_id,
+                    ConversationParticipant.removed_at.is_(None),
                 )
             )
             recipient_user_ids = [
@@ -102,11 +103,11 @@ async def send_message(
                 aggregate_id=conversation_id,
                 payload={
                     "conversation_id": str(conversation_id),
+                    "recipient_user_ids": recipient_user_ids,
                     "event": {
                         "type": "message.created",
                         "data": response.model_dump(mode="json"),
-                    "recipient_user_ids": recipient_user_ids,
-                    },
+                                        },
                 },
             )
 
@@ -170,8 +171,8 @@ async def forward_message(
 
             recipient_result = await session.execute(
                 select(ConversationParticipant.user_id).where(
-                    ConversationParticipant.conversation_id
-                    == destination_conversation_id
+                    ConversationParticipant.conversation_id == destination_conversation_id,
+                    ConversationParticipant.removed_at.is_(None),
                 )
             )
             recipient_user_ids = [
@@ -185,11 +186,11 @@ async def forward_message(
                     aggregate_id=destination_conversation_id,
                     payload={
                         "conversation_id": str(destination_conversation_id),
+                        "recipient_user_ids": recipient_user_ids,
                         "event": {
                             "type": "message.forwarded",
                             "data": response.model_dump(mode="json"),
-                        "recipient_user_ids": recipient_user_ids,
-                        },
+                                                },
                     },
                 )
             )
@@ -205,6 +206,7 @@ async def forward_message(
         raise
 
 
+
 async def get_messages(
     session: AsyncSession,
     conversation_id: UUID,
@@ -212,13 +214,13 @@ async def get_messages(
     limit: int = 50,
     before_id: UUID | None = None,
 ):
-    is_member = await message_repository.is_conversation_member(
+    membership = await message_repository.get_membership_for_history(
         session,
         conversation_id,
         user.id,
     )
 
-    if not is_member:
+    if membership is None:
         raise MessageAccessError(
             "Conversation not found or access denied"
         )
@@ -227,12 +229,15 @@ async def get_messages(
         messages, has_more = await message_repository.get_message_page(
             session=session,
             conversation_id=conversation_id,
+            user_id=user.id,
             limit=limit,
             before_id=before_id,
         )
 
     except ValueError as exc:
         raise InvalidMessageCursorError(str(exc)) from exc
+    except PermissionError as exc:
+        raise MessageAccessError(str(exc)) from exc
 
     next_before_id = messages[0].id if messages and has_more else None
 
@@ -250,7 +255,7 @@ async def get_messages_after(
     after_id: UUID,
     limit: int = 100,
 ):
-    """Recover messages created after the client's last received message."""
+    """Recover messages after a cursor for active members only."""
 
     is_member = await message_repository.is_conversation_member(
         session,
@@ -267,11 +272,14 @@ async def get_messages_after(
         messages, has_more = await message_repository.get_messages_after(
             session=session,
             conversation_id=conversation_id,
+            user_id=user.id,
             after_id=after_id,
             limit=limit,
         )
     except ValueError as exc:
         raise InvalidMessageCursorError(str(exc)) from exc
+    except PermissionError as exc:
+        raise MessageAccessError(str(exc)) from exc
 
     return {
         "messages": messages,
@@ -352,12 +360,24 @@ async def mutate_message(
                 if message.edited_at else None
             )
 
+        recipient_result = await session.execute(
+            select(ConversationParticipant.user_id).where(
+                ConversationParticipant.conversation_id == conversation_id,
+                ConversationParticipant.removed_at.is_(None),
+            )
+        )
+        recipient_user_ids = [
+            str(user_id)
+            for user_id in recipient_result.scalars().all()
+        ]
+
         session.add(
             OutboxEvent(
                 event_type=event_type,
                 aggregate_id=conversation_id,
                 payload={
                     "conversation_id": str(conversation_id),
+                    "recipient_user_ids": recipient_user_ids,
                     "event": event_data,
                 },
             )

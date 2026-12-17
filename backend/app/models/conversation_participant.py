@@ -1,4 +1,4 @@
-﻿
+
 import uuid
 from datetime import datetime
 
@@ -58,11 +58,22 @@ class ConversationParticipant(Base):
         nullable=True,
     )
 
+    removed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    removed_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     conversation: Mapped["Conversation"] = relationship(
         back_populates="participants",
     )
 
     user: Mapped["User"] = relationship(
         back_populates="memberships",
+        foreign_keys="[ConversationParticipant.user_id]",
     )
 

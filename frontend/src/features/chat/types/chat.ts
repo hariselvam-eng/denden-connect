@@ -1,14 +1,13 @@
 
-
 export interface Participant {
   user_id: string;
   username: string;
   role: string;
   joined_at: string;
+  removed_at: string | null;
   last_read_at: string | null;
   last_read_message_id: string | null;
 }
-
 
 export interface Conversation {
   id: string;
@@ -19,8 +18,10 @@ export interface Conversation {
   updated_at: string;
   unread_count: number;
   last_message_preview: string | null;
-last_message_at: string | null;
-last_message_deleted: boolean;
+  last_message_at: string | null;
+  last_message_deleted: boolean;
+  is_removed: boolean;
+  removed_at: string | null;
 }
 
 export interface ConversationDetail extends Conversation {
@@ -58,6 +59,7 @@ export interface SendMessageRequest {
   content: string;
   reply_to_message_id?: string | null;
 }
+
 export interface PublicUser {
   id: string;
   username: string;

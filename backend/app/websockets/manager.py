@@ -19,6 +19,7 @@ LISTENER_RETRY_SECONDS = 3
 class ConnectionManager:
     def __init__(self):
         self.active_connections: dict[object, set[WebSocket]] = {}
+        self.conversation_connection_users: dict[object, dict[WebSocket, object]] = {}
         self.active_user_connections: dict[object, set[WebSocket]] = {}
 
         self.lock = asyncio.Lock()
@@ -141,9 +142,10 @@ class ConnectionManager:
         conversation_id,
         websocket: WebSocket,
         *,
+        user_id=None,
         accept: bool = True,
     ):
-        """Register a WebSocket under a conversation."""
+        """Register a conversation socket and its authenticated user."""
         if accept:
             await websocket.accept()
 
@@ -151,6 +153,9 @@ class ConnectionManager:
 
         async with self.lock:
             self.active_connections.setdefault(key, set()).add(websocket)
+            self.conversation_connection_users.setdefault(key, {})[websocket] = (
+                self._normalized_key(user_id) if user_id is not None else None
+            )
 
         logger.debug("Client connected to conversation %s", conversation_id)
 
@@ -162,11 +167,17 @@ class ConnectionManager:
                 self.active_connections,
             )
             connections = self.active_connections.get(key)
+            identities = self.conversation_connection_users.get(key)
 
             if connections:
                 connections.discard(websocket)
                 if not connections:
                     self.active_connections.pop(key, None)
+
+            if identities:
+                identities.pop(websocket, None)
+                if not identities:
+                    self.conversation_connection_users.pop(key, None)
 
         logger.debug("Client disconnected from conversation %s", conversation_id)
 
@@ -216,24 +227,45 @@ class ConnectionManager:
                 all_sockets.update(sockets)
 
             self.active_connections.clear()
+            self.conversation_connection_users.clear()
             self.active_user_connections.clear()
 
         for websocket in all_sockets:
             with suppress(Exception):
                 await websocket.close(code=1001)
 
-    async def broadcast_local(self, conversation_id, message: dict):
-        """Send an event to local sockets for one conversation."""
+    async def broadcast_local(
+        self,
+        conversation_id,
+        message: dict,
+        recipient_user_ids=None,
+    ):
+        """Send events only to authorized local conversation sockets."""
         async with self.lock:
             key = self._resolve_key(
                 conversation_id,
                 self.active_connections,
             )
             connections = list(self.active_connections.get(key, set()))
+            identities = dict(self.conversation_connection_users.get(key, {}))
+
+        allowed_ids = None
+        if recipient_user_ids is not None:
+            allowed_ids = {
+                self._normalized_key(value)
+                for value in recipient_user_ids
+            }
 
         dead_connections = []
+        unauthorized_connections = []
 
         for websocket in connections:
+            socket_user_id = identities.get(websocket)
+
+            if allowed_ids is not None and socket_user_id not in allowed_ids:
+                unauthorized_connections.append(websocket)
+                continue
+
             try:
                 await websocket.send_json(message)
             except (WebSocketDisconnect, RuntimeError, OSError):
@@ -245,8 +277,63 @@ class ConnectionManager:
                 )
                 dead_connections.append(websocket)
 
+        for websocket in unauthorized_connections:
+            with suppress(Exception):
+                await websocket.close(
+                    code=4403,
+                    reason="Conversation access revoked",
+                )
+            await self.disconnect(conversation_id, websocket)
+
         for websocket in dead_connections:
             await self.disconnect(conversation_id, websocket)
+
+    async def disconnect_conversation_user(
+        self,
+        conversation_id,
+        user_id,
+        *,
+        code: int = 4403,
+        reason: str = "Conversation access revoked",
+    ):
+        """Close one user's sockets for a specific conversation."""
+        conversation_key = self._normalized_key(conversation_id)
+        target_user_key = self._normalized_key(user_id)
+
+        async with self.lock:
+            key = self._resolve_key(
+                conversation_id,
+                self.active_connections,
+            )
+            connections = self.active_connections.get(key, set())
+            identities = self.conversation_connection_users.get(key, {})
+
+            targets = [
+                websocket
+                for websocket in list(connections)
+                if identities.get(websocket) == target_user_key
+            ]
+
+            for websocket in targets:
+                connections.discard(websocket)
+                identities.pop(websocket, None)
+
+            if not connections:
+                self.active_connections.pop(key, None)
+
+            if not identities:
+                self.conversation_connection_users.pop(key, None)
+
+        for websocket in targets:
+            with suppress(Exception):
+                await websocket.close(code=code, reason=reason)
+
+        logger.info(
+            "Revoked %s conversation socket(s) for user %s in conversation %s",
+            len(targets),
+            user_id,
+            conversation_key,
+        )
 
     async def broadcast_user_local(self, user_id, message: dict):
         """Send an inbox event to every local socket for one user."""
@@ -355,13 +442,29 @@ class ConnectionManager:
                 if conversation_id is not None:
                     conversation_id = str(UUID(str(conversation_id)))
 
-                recipient_user_ids = payload.get("recipient_user_ids", [])
-                if not isinstance(recipient_user_ids, list):
+                recipient_user_ids = payload.get("recipient_user_ids")
+                if (
+                    recipient_user_ids is not None
+                    and not isinstance(recipient_user_ids, list)
+                ):
                     continue
 
-                normalized_user_ids = [
+                normalized_user_ids = (
+                    [
+                        str(UUID(str(user_id)))
+                        for user_id in recipient_user_ids
+                    ]
+                    if recipient_user_ids is not None
+                    else None
+                )
+
+                disconnect_user_ids = payload.get("disconnect_user_ids", [])
+                if not isinstance(disconnect_user_ids, list):
+                    continue
+
+                normalized_disconnect_ids = [
                     str(UUID(str(user_id)))
-                    for user_id in recipient_user_ids
+                    for user_id in disconnect_user_ids
                 ]
 
                 if conversation_id is None and not normalized_user_ids:
@@ -391,7 +494,15 @@ class ConnectionManager:
                 await self.broadcast_local(
                     conversation_id,
                     outgoing_event,
+                    recipient_user_ids=normalized_user_ids,
                 )
+
+                # Deliver removal activity before revoking sockets.
+                for revoked_user_id in normalized_disconnect_ids:
+                    await self.disconnect_conversation_user(
+                        conversation_id,
+                        revoked_user_id,
+                    )
 
             if normalized_user_ids:
                 inbox_event = {

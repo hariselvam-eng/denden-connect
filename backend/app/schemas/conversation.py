@@ -38,6 +38,7 @@ class GroupConversationCreate(BaseModel):
 
 
 
+
 class ParticipantResponse(BaseModel):
     user_id: UUID
     username: str = Field(
@@ -47,6 +48,7 @@ class ParticipantResponse(BaseModel):
     joined_at: datetime
     last_read_at: datetime | None = None
     last_read_message_id: UUID | None = None
+    removed_at: datetime | None = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -60,6 +62,8 @@ class ConversationResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     unread_count: int = 0
+    is_removed: bool = False
+    removed_at: datetime | None = None
 
     model_config = ConfigDict(from_attributes=True)
     last_message_preview: str | None = None

@@ -220,6 +220,7 @@ async def publish_event(
     conversation_id = event_payload.get("conversation_id")
     event_data = event_payload.get("event")
     recipient_user_ids = event_payload.get("recipient_user_ids", [])
+    disconnect_user_ids = event_payload.get("disconnect_user_ids", [])
 
     if not conversation_id:
         raise ValueError(
@@ -236,11 +237,21 @@ async def publish_event(
             f"Outbox event {event_id} has invalid recipient_user_ids"
         )
 
+    if not isinstance(disconnect_user_ids, list):
+        raise ValueError(
+            f"Outbox event {event_id} has invalid disconnect_user_ids"
+        )
+
     conversation_id = str(uuid.UUID(str(conversation_id)))
 
     normalized_recipient_ids = [
         str(uuid.UUID(str(user_id)))
         for user_id in recipient_user_ids
+    ]
+
+    normalized_disconnect_ids = [
+        str(uuid.UUID(str(user_id)))
+        for user_id in disconnect_user_ids
     ]
 
     outgoing_event = dict(event_data)
@@ -251,6 +262,7 @@ async def publish_event(
         "conversation_id": conversation_id,
         "event": outgoing_event,
         "recipient_user_ids": normalized_recipient_ids,
+        "disconnect_user_ids": normalized_disconnect_ids,
     }
 
     await redis.publish(

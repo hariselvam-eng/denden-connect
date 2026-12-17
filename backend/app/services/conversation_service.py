@@ -1,5 +1,6 @@
 
 import hashlib
+from datetime import timezone
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, select
@@ -55,6 +56,7 @@ async def _record_group_activity(
     actor: User,
     content: str,
     recipient_user_ids: list[UUID],
+    disconnect_user_ids: list[UUID] | None = None,
 ) -> Message:
     message = Message(
         conversation_id=conversation_id,
@@ -77,6 +79,12 @@ async def _record_group_activity(
                 "recipient_user_ids": [
                     str(user_id)
                     for user_id in sorted(set(recipient_user_ids), key=str)
+                ],
+                "disconnect_user_ids": [
+                    str(user_id)
+                    for user_id in sorted(
+                        set(disconnect_user_ids or []), key=str
+                    )
                 ],
                 "event": {
                     "type": "message.created",
@@ -313,8 +321,14 @@ async def add_participant(
     if actor_membership is None:
         raise NotConversationParticipantError
 
+    if actor_membership.removed_at is not None:
+        raise NotConversationParticipantError
+
     if conversation.type != "group" or actor_membership.role != "admin":
         raise AdminPermissionError
+
+    if actor_id == new_user_id:
+        raise ParticipantAlreadyExistsError
 
     existing_membership = await conversation_repository.get_membership(
         session,
@@ -322,7 +336,7 @@ async def add_participant(
         new_user_id,
     )
 
-    if existing_membership is not None:
+    if existing_membership is not None and existing_membership.removed_at is None:
         raise ParticipantAlreadyExistsError
 
     new_user = await session.get(User, new_user_id)
@@ -334,18 +348,28 @@ async def add_participant(
     if actor is None:
         raise UserNotFoundError
 
-    session.add(
-        ConversationParticipant(
+    if existing_membership is None:
+        membership = ConversationParticipant(
             conversation_id=conversation_id,
             user_id=new_user_id,
             role="member",
         )
-    )
+        session.add(membership)
+    else:
+        membership = existing_membership
+        membership.role = "member"
+        membership.joined_at = func.now()
+        membership.removed_at = None
+        membership.removed_by = None
+        membership.last_read_at = None
+        membership.last_read_message_id = None
+
     await session.flush()
 
     recipient_result = await session.execute(
         select(ConversationParticipant.user_id).where(
-            ConversationParticipant.conversation_id == conversation_id
+            ConversationParticipant.conversation_id == conversation_id,
+            ConversationParticipant.removed_at.is_(None),
         )
     )
     recipients = list(recipient_result.scalars().all())
@@ -365,7 +389,6 @@ async def add_participant(
         session,
         conversation_id,
     )
-
 
 async def remove_participant(
     session: AsyncSession,
@@ -390,6 +413,9 @@ async def remove_participant(
     if actor_membership is None:
         raise NotConversationParticipantError
 
+    if actor_membership.removed_at is not None:
+        raise NotConversationParticipantError
+
     if conversation.type != "group" or actor_membership.role != "admin":
         raise AdminPermissionError
 
@@ -399,45 +425,52 @@ async def remove_participant(
         target_user_id,
     )
 
-    if target_membership is None:
+    if target_membership is None or target_membership.removed_at is not None:
         raise NotConversationParticipantError
 
     if target_membership.role == "admin":
-        admin_count = sum(
-            1 for participant in conversation.participants
-            if participant.role == "admin"
+        admin_count = await session.scalar(
+            select(func.count()).select_from(ConversationParticipant).where(
+                ConversationParticipant.conversation_id == conversation_id,
+                ConversationParticipant.role == "admin",
+                ConversationParticipant.removed_at.is_(None),
+            )
         )
 
-        if admin_count <= 1:
+        if (admin_count or 0) <= 1:
             raise LastAdminRemovalError
 
     actor = await session.get(User, actor_id)
     target = await session.get(User, target_user_id)
+
     if actor is None or target is None:
         raise UserNotFoundError
 
     recipient_result = await session.execute(
         select(ConversationParticipant.user_id).where(
-            ConversationParticipant.conversation_id == conversation_id
+            ConversationParticipant.conversation_id == conversation_id,
+            ConversationParticipant.removed_at.is_(None),
         )
     )
     recipients = list(recipient_result.scalars().all())
 
-    # Include the removed user in this event's live delivery.
-    recipients.append(target_user_id)
+    if target_user_id not in recipients:
+        recipients.append(target_user_id)
 
-    await _record_group_activity(
+    removal_message = await _record_group_activity(
         session,
         conversation_id,
         actor,
         f"{_group_activity_name(actor)} removed "
         f"{_group_activity_name(target)} from the group.",
         recipients,
+        disconnect_user_ids=[target_user_id],
     )
 
-    await session.delete(target_membership)
-    await session.commit()
+    target_membership.removed_at = removal_message.created_at
+    target_membership.removed_by = actor_id
 
+    await session.commit()
 
 async def update_group_title(
     session: AsyncSession,
@@ -462,10 +495,14 @@ async def update_group_title(
     if membership is None:
         raise NotConversationParticipantError
 
+    if membership.removed_at is not None:
+        raise NotConversationParticipantError
+
     if conversation.type != "group" or membership.role != "admin":
         raise AdminPermissionError
 
     actor = await session.get(User, actor_id)
+
     if actor is None:
         raise UserNotFoundError
 
@@ -478,7 +515,8 @@ async def update_group_title(
     if old_title != new_title:
         recipient_result = await session.execute(
             select(ConversationParticipant.user_id).where(
-                ConversationParticipant.conversation_id == conversation_id
+                ConversationParticipant.conversation_id == conversation_id,
+                ConversationParticipant.removed_at.is_(None),
             )
         )
         recipients = list(recipient_result.scalars().all())
@@ -501,7 +539,6 @@ async def update_group_title(
         conversation_id,
     )
 
-
 async def mark_conversation_read(
     session: AsyncSession,
     conversation_id: UUID,
@@ -516,6 +553,9 @@ async def mark_conversation_read(
         )
 
         if membership is None:
+            raise NotConversationParticipantError
+
+        if membership.removed_at is not None:
             raise NotConversationParticipantError
 
         previous_last_read_at = membership.last_read_at

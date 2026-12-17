@@ -329,3 +329,46 @@ async def test_publish_event_preserves_recipient_user_ids(monkeypatch):
     assert published["payload"]["conversation_id"] == event.payload["conversation_id"]
     assert published["payload"]["event"]["type"] == event.payload["event"]["type"]
     assert published["payload"]["event"]["event_id"] == str(event.id)
+
+
+# VIVRE_OUTBOX_REVOCATION_TESTS
+
+# ---------------------------------------------------------
+# Outbox preserves disconnect_user_ids when publishing.
+# ---------------------------------------------------------
+@pytest.mark.asyncio
+async def test_publish_event_preserves_disconnect_user_ids(monkeypatch):
+    token = uuid4()
+    event = FakeEvent(token=token)
+
+    recipient_ids = [str(uuid4()), str(uuid4())]
+    disconnect_ids = [str(uuid4())]
+
+    event.payload["recipient_user_ids"] = recipient_ids
+    event.payload["disconnect_user_ids"] = disconnect_ids
+
+    published = {}
+
+    async def fake_publish(channel, data):
+        published["channel"] = channel
+        published["payload"] = json.loads(data)
+
+    monkeypatch.setattr(
+        outbox_worker,
+        "AsyncSessionLocal",
+        FakeSessionFactory(event),
+    )
+    monkeypatch.setattr(
+        outbox_worker.redis_client,
+        "publish",
+        fake_publish,
+    )
+
+    result = await outbox_worker.publish_event(event.id, token)
+
+    assert result is True
+    assert published["payload"]["recipient_user_ids"] == recipient_ids
+    assert published["payload"]["disconnect_user_ids"] == disconnect_ids
+    assert published["payload"]["conversation_id"] == event.payload["conversation_id"]
+    assert published["payload"]["event"]["type"] == event.payload["event"]["type"]
+    assert published["payload"]["event"]["event_id"] == str(event.id)

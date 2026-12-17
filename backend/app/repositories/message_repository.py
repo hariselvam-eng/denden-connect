@@ -9,6 +9,7 @@ from app.models.message import Message
 from app.models.conversation_participant import ConversationParticipant
 
 
+
 async def is_conversation_member(
     session: AsyncSession,
     conversation_id: UUID,
@@ -17,10 +18,23 @@ async def is_conversation_member(
     statement = select(ConversationParticipant).where(
         ConversationParticipant.conversation_id == conversation_id,
         ConversationParticipant.user_id == user_id,
+        ConversationParticipant.removed_at.is_(None),
     )
 
     result = await session.execute(statement)
     return result.scalar_one_or_none() is not None
+
+async def get_membership_for_history(
+    session: AsyncSession,
+    conversation_id: UUID,
+    user_id: UUID,
+) -> ConversationParticipant | None:
+    statement = select(ConversationParticipant).where(
+        ConversationParticipant.conversation_id == conversation_id,
+        ConversationParticipant.user_id == user_id,
+    )
+    result = await session.execute(statement)
+    return result.scalar_one_or_none()
 
 
 async def create_message(
@@ -102,23 +116,46 @@ async def create_message(
     return existing_message, False
 
 
+
 async def get_message_page(
     session: AsyncSession,
     conversation_id: UUID,
+    user_id: UUID,
     limit: int,
     before_id: UUID | None = None,
 ) -> tuple[list[Message], bool]:
 
+    membership = await get_membership_for_history(
+        session,
+        conversation_id,
+        user_id,
+    )
+
+    if membership is None:
+        raise PermissionError("Conversation access denied")
+
     statement = select(Message).where(
         Message.conversation_id == conversation_id,
         Message.deleted_at.is_(None),
+        Message.created_at >= membership.joined_at,
     )
+
+    if membership.removed_at is not None:
+        statement = statement.where(
+            Message.created_at <= membership.removed_at,
+        )
 
     if before_id is not None:
         cursor_statement = select(Message).where(
             Message.id == before_id,
             Message.conversation_id == conversation_id,
+            Message.created_at >= membership.joined_at,
         )
+
+        if membership.removed_at is not None:
+            cursor_statement = cursor_statement.where(
+                Message.created_at <= membership.removed_at,
+            )
 
         cursor_result = await session.execute(cursor_statement)
         cursor_message = cursor_result.scalar_one_or_none()
@@ -155,12 +192,23 @@ async def get_message_page(
 async def get_messages_after(
     session: AsyncSession,
     conversation_id: UUID,
+    user_id: UUID,
     after_id: UUID,
     limit: int = 100,
 ) -> tuple[list[Message], bool]:
     """
     Fetch messages chronologically after a known message cursor.
+    Active membership is required.
     """
+
+    is_active_member = await is_conversation_member(
+        session,
+        conversation_id,
+        user_id,
+    )
+
+    if not is_active_member:
+        raise PermissionError("Active conversation membership required")
 
     cursor_statement = select(Message).where(
         Message.id == after_id,
@@ -197,6 +245,7 @@ async def get_messages_after(
     messages = messages[:limit]
 
     return messages, has_more
+
 async def get_message(
     session: AsyncSession,
     conversation_id: UUID,

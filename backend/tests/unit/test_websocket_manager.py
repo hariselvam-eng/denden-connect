@@ -343,3 +343,117 @@ async def test_publish_includes_recipient_user_ids():
     )
 
     assert published_payload["recipient_user_ids"] == recipient_ids
+
+
+# VIVRE_REMOVAL_REVOCATION_TESTS
+
+# ---------------------------------------------------------
+# Removed member receives activity before socket revocation.
+# All their conversation sockets close, but inbox remains.
+# ---------------------------------------------------------
+@pytest.mark.asyncio
+async def test_removal_activity_delivered_before_targeted_socket_revocation():
+    manager = ConnectionManager()
+
+    conversation_id = uuid4()
+    removed_user_id = uuid4()
+    active_user_id = uuid4()
+
+    removed_socket_one = AsyncMock()
+    removed_socket_two = AsyncMock()
+    active_socket = AsyncMock()
+    removed_inbox_socket = AsyncMock()
+
+    await manager.connect(
+        conversation_id,
+        removed_socket_one,
+        user_id=removed_user_id,
+        accept=False,
+    )
+    await manager.connect(
+        conversation_id,
+        removed_socket_two,
+        user_id=removed_user_id,
+        accept=False,
+    )
+    await manager.connect(
+        conversation_id,
+        active_socket,
+        user_id=active_user_id,
+        accept=False,
+    )
+    await manager.connect_user(
+        removed_user_id,
+        removed_inbox_socket,
+        accept=False,
+    )
+
+    event_id = str(uuid4())
+    activity_event = {
+        "type": "message.created",
+        "data": {"content": "A member was removed"},
+    }
+
+    payload = {
+        "event_id": event_id,
+        "conversation_id": str(conversation_id),
+        "recipient_user_ids": [
+            str(removed_user_id),
+            str(active_user_id),
+        ],
+        "disconnect_user_ids": [str(removed_user_id)],
+        "event": activity_event,
+    }
+
+    class FakePubSub:
+        async def listen(self):
+            yield {
+                "type": "message",
+                "data": json.dumps(payload),
+            }
+
+    manager.pubsub = FakePubSub()
+
+    await manager._listen_for_events()
+
+    delivered_event = {
+        **activity_event,
+        "event_id": event_id,
+    }
+
+    # Removal activity must reach both users before revocation.
+    removed_socket_one.send_json.assert_awaited_once_with(delivered_event)
+    removed_socket_two.send_json.assert_awaited_once_with(delivered_event)
+    active_socket.send_json.assert_awaited_once_with(delivered_event)
+
+    # Every removed-member conversation socket must close with 4403.
+    removed_socket_one.close.assert_awaited_once_with(
+        code=4403,
+        reason="Conversation access revoked",
+    )
+    removed_socket_two.close.assert_awaited_once_with(
+        code=4403,
+        reason="Conversation access revoked",
+    )
+
+    # Other active group members remain connected.
+    active_socket.close.assert_not_awaited()
+    assert active_socket in manager.active_connections[conversation_id]
+
+    # Removed user's conversation sockets are unregistered.
+    assert removed_socket_one not in manager.active_connections.get(
+        conversation_id, set()
+    )
+    assert removed_socket_two not in manager.active_connections.get(
+        conversation_id, set()
+    )
+
+    # The inbox socket remains connected and receives its inbox event.
+    removed_inbox_socket.send_json.assert_awaited_once_with({
+        "type": "inbox.changed",
+        "conversation_id": str(conversation_id),
+        "cause": "message.created",
+        "event_id": event_id,
+    })
+    removed_inbox_socket.close.assert_not_awaited()
+    assert removed_inbox_socket in manager.active_user_connections[removed_user_id]

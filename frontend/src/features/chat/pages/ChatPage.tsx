@@ -149,6 +149,10 @@ export default function ChatPage() {
   const [groupError, setGroupError] = useState<string | null>(null);
   const [memberQuery, setMemberQuery] = useState("");
   const [memberResults, setMemberResults] = useState<PublicUser[]>([]);
+  const [memberToRemove, setMemberToRemove] = useState<{
+    user_id: string;
+    username: string;
+  } | null>(null);
 
   const [loadingConversations, setLoadingConversations] = useState(true);
   const [sending, setSending] = useState(false);
@@ -158,9 +162,20 @@ export default function ChatPage() {
     (conversation) => conversation.id === activeId,
   );
 
+  // Only participants with an explicit null removed_at are active.
+  // The API schema must return removed_at for every participant.
+  const activeParticipants =
+    activeConversation?.participants.filter(
+      (participant) => participant.removed_at === null,
+    ) ?? [];
+
   const activeName = activeConversation
     ? getConversationName(activeConversation, currentUser?.id ?? "")
     : "";
+
+  const isRemovedMember = Boolean(
+    activeConversation?.type === "group" && activeConversation.is_removed,
+  );
 
   const visibleMessages =
     activeId && messagesConversationId === activeId ? messages : [];
@@ -192,6 +207,8 @@ export default function ChatPage() {
             last_message_preview: conversation.last_message_preview ?? null,
             last_message_at: conversation.last_message_at ?? null,
             last_message_deleted: conversation.last_message_deleted ?? false,
+            is_removed: conversation.is_removed ?? detail.is_removed ?? false,
+            removed_at: conversation.removed_at ?? detail.removed_at ?? null,
             updated_at: conversation.updated_at,
           };
         }),
@@ -291,19 +308,21 @@ useEffect(() => {
         setError(null);
 
         try {
-          await chatApi.markConversationRead(
-            conversationId,
-            ordered.length ? ordered[ordered.length - 1].id : null,
-          );
-
-          if (!cancelled) {
-            setConversations((current) =>
-              current.map((item) =>
-                item.id === conversationId
-                  ? { ...item, unread_count: 0 }
-                  : item,
-              ),
+          if (!isRemovedMember) {
+            await chatApi.markConversationRead(
+              conversationId,
+              ordered.length ? ordered[ordered.length - 1].id : null,
             );
+
+            if (!cancelled) {
+              setConversations((current) =>
+                current.map((item) =>
+                  item.id === conversationId
+                    ? { ...item, unread_count: 0 }
+                    : item,
+                ),
+              );
+            }
           }
         } catch {
           // Don't clear unread badge without server confirmation.
@@ -321,12 +340,12 @@ useEffect(() => {
     return () => {
       cancelled = true;
     };
-  }, [activeId]);
+  }, [activeId, isRemovedMember]);
 
   // Realtime messages and read cursor events.
   useEffect(() => {
     const accessToken = useAuthStore.getState().accessToken;
-    if (!activeId || !accessToken) return;
+    if (!activeId || !accessToken || isRemovedMember) return;
 
     let disposed = false;
     const conversationId = activeId;
@@ -468,7 +487,7 @@ useEffect(() => {
       disposed = true;
       socket.close();
     };
-  }, [activeId, currentUser?.id]);
+  }, [activeId, currentUser?.id, isRemovedMember]);
 
   // Debounced new-direct-chat user search.
   useEffect(() => {
@@ -585,7 +604,7 @@ useEffect(() => {
   }
 
   function renameGroup() {
-    if (!activeConversation || !isGroupAdmin) return;
+    if (!activeConversation || isRemovedMember || !isGroupAdmin) return;
 
     setRenameTitle(activeConversation.title ?? "");
     setGroupError(null);
@@ -593,7 +612,7 @@ useEffect(() => {
   }
 
   async function saveGroupRename() {
-    if (!activeConversation || !isGroupAdmin) return;
+    if (!activeConversation || isRemovedMember || !isGroupAdmin) return;
 
     const nextTitle = renameTitle.trim();
 
@@ -628,7 +647,7 @@ useEffect(() => {
     }
   }
   async function addGroupMember(user: PublicUser) {
-    if (!activeConversation) return;
+    if (!activeConversation || isRemovedMember || !isGroupAdmin) return;
     setGroupSaving(true);
     try {
       await chatApi.addParticipant(activeConversation.id, user.id);
@@ -645,23 +664,50 @@ useEffect(() => {
     }
   }
 
-  async function removeGroupMember(userId: string) {
-    if (!activeConversation) return;
-    if (!window.confirm("Remove this participant from the group?")) return;
-
-    setGroupSaving(true);
-    try {
-      await chatApi.removeParticipant(activeConversation.id, userId);
-      const updated = await chatApi.getConversation(activeConversation.id);
-      setConversations((current) =>
-        current.map((item) => (item.id === updated.id ? updated : item)),
-      );
-    } catch {
-      setGroupError("Couldn't remove this participant.");
-    } finally {
-      setGroupSaving(false);
-    }
+ function removeGroupMember(userId: string, username: string) {
+  if (!activeConversation || isRemovedMember || !isGroupAdmin || groupSaving) {
+    return;
   }
+
+  setMemberToRemove({
+    user_id: userId,
+    username,
+  });
+}
+
+async function confirmRemoveGroupMember() {
+  if (
+    !activeConversation ||
+    !memberToRemove ||
+    isRemovedMember ||
+    !isGroupAdmin ||
+    groupSaving
+  ) {
+    return;
+  }
+
+  setGroupSaving(true);
+  setGroupError(null);
+
+  try {
+    await chatApi.removeParticipant(
+      activeConversation.id,
+      memberToRemove.user_id,
+    );
+
+    const updated = await chatApi.getConversation(activeConversation.id);
+
+    setConversations((current) =>
+      current.map((item) => (item.id === updated.id ? updated : item)),
+    );
+
+    setMemberToRemove(null);
+  } catch {
+    setGroupError("Couldn't remove this participant. Please try again.");
+  } finally {
+    setGroupSaving(false);
+  }
+}
 
   async function searchMembers(query: string) {
     setMemberQuery(query);
@@ -674,12 +720,14 @@ useEffect(() => {
       const result = await chatApi.searchUsers(query.trim());
       setMemberResults(
         result.users.filter(
-          (user) =>
-            user.id !== currentUser?.id &&
-            !activeConversation.participants.some(
-              (participant) => participant.user_id === user.id,
-            ),
-        ),
+        (user) =>
+          user.id !== currentUser?.id &&
+          !activeConversation.participants.some(
+            (participant) =>
+              participant.user_id === user.id &&
+              participant.removed_at === null,
+          ),
+      )
       );
     } catch {
       setMemberResults([]);
@@ -688,7 +736,7 @@ useEffect(() => {
 
   async function sendMessage() {
     const content = message.trim();
-    if (!content || !activeId || sending) return;
+    if (!content || !activeId || sending || isRemovedMember) return;
 
     if (!currentUser?.id) {
       setError("Your session is unavailable. Please sign in again.");
@@ -732,11 +780,13 @@ useEffect(() => {
   }
 
   const isGroupAdmin =
-    activeConversation?.participants.some(
+    !isRemovedMember &&
+    (activeConversation?.participants.some(
       (participant) =>
         participant.user_id === currentUser?.id &&
+        participant.removed_at === null &&
         participant.role === "admin",
-    ) ?? false;
+    ) ?? false);
 
   return (
     <main className="h-dvh min-h-[560px] bg-[#f6f7f9] p-0 md:p-5">
@@ -856,6 +906,11 @@ useEffect(() => {
                         <span className="truncate text-sm font-semibold text-gray-800">
                           {name}
                         </span>
+                        {conversation.is_removed && (
+                          <span className="shrink-0 rounded-full bg-gray-100 px-2 py-0.5 text-[10px] font-semibold text-gray-500">
+                            Removed
+                          </span>
+                        )}
                         <span className="shrink-0 text-[11px] text-gray-400">
                           {formatTime(
                             conversation.last_message_at ??
@@ -934,7 +989,7 @@ useEffect(() => {
                   </div>
                 </div>
 
-                {activeConversation.type === "group" && (
+                {activeConversation.type === "group" && !isRemovedMember && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1033,35 +1088,48 @@ useEffect(() => {
               </div>
 
               <footer className="shrink-0 border-t border-gray-100 bg-white px-4 py-4 md:px-8 md:py-5">
-                <div className="mx-auto flex max-w-4xl items-end gap-2 rounded-2xl border border-gray-200 bg-white p-2 shadow-sm">
-                  <textarea
-                    value={message}
-                    onChange={(event) => setMessage(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" && !event.shiftKey) {
-                        event.preventDefault();
-                        void sendMessage();
-                      }
-                    }}
-                    rows={1}
-                    placeholder="Write a message..."
-                    className="max-h-32 min-h-10 flex-1 resize-y bg-transparent px-2 py-2 text-sm outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void sendMessage()}
-                    disabled={!message.trim() || sending}
-                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-black text-white disabled:bg-gray-200 disabled:text-gray-400"
-                    aria-label="Send message"
+                {isRemovedMember ? (
+                  <div
+                    role="status"
+                    className="mx-auto max-w-4xl rounded-2xl border border-gray-200 bg-gray-50 px-4 py-4 text-center"
                   >
-                    <Send size={17} />
-                  </button>
-                </div>
-                <p className="mt-3 text-center text-[10px] text-gray-400">
-                  {sending
-                    ? "Sending…"
-                    : "Press Enter to send · Shift + Enter for a new line"}
-                </p>
+                    <p className="text-sm font-medium leading-6 text-gray-600">
+                      You are no longer a member of this group. You can view previous messages but cannot send new messages.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <div className="mx-auto flex max-w-4xl items-end gap-2 rounded-2xl border border-gray-200 bg-white p-2 shadow-sm">
+                      <textarea
+                        value={message}
+                        onChange={(event) => setMessage(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" && !event.shiftKey) {
+                            event.preventDefault();
+                            void sendMessage();
+                          }
+                        }}
+                        rows={1}
+                        placeholder="Write a message..."
+                        className="max-h-32 min-h-10 flex-1 resize-y bg-transparent px-2 py-2 text-sm outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void sendMessage()}
+                        disabled={!message.trim() || sending}
+                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-black text-white disabled:bg-gray-200 disabled:text-gray-400"
+                        aria-label="Send message"
+                      >
+                        <Send size={17} />
+                      </button>
+                    </div>
+                    <p className="mt-3 text-center text-[10px] text-gray-400">
+                      {sending
+                        ? "Sending?"
+                        : "Press Enter to send ? Shift + Enter for a new line"}
+                    </p>
+                  </>
+                )}
               </footer>
             </>
           ) : (
@@ -1217,7 +1285,9 @@ useEffect(() => {
       )}
 
       {/* Manage group */}
-      {groupManageOpen && activeConversation?.type === "group" && (
+      {groupManageOpen &&
+        activeConversation?.type === "group" &&
+        !isRemovedMember && (
         <Modal
           title="Group management"
           onClose={() => setGroupManageOpen(false)}
@@ -1260,10 +1330,10 @@ useEffect(() => {
             )}
 
             <h3 className="pt-2 text-xs font-semibold uppercase tracking-wider text-gray-400">
-              Participants ({activeConversation.participants.length})
+              Participants ({activeParticipants.length})
             </h3>
 
-            {activeConversation.participants.map((participant) => (
+            {activeParticipants.map((participant) => (
               <div
                 key={participant.user_id}
                 className="flex items-center gap-3 rounded-xl p-3"
@@ -1285,7 +1355,10 @@ useEffect(() => {
                       type="button"
                       disabled={groupSaving}
                       onClick={() =>
-                        void removeGroupMember(participant.user_id)
+                        removeGroupMember(
+                          participant.user_id,
+                          participant.username,
+                        )
                       }
                       aria-label={`Remove ${participant.username}`}
                       className="rounded-lg p-2 text-red-500 hover:bg-red-50"
@@ -1307,7 +1380,60 @@ useEffect(() => {
           </div>
         </Modal>
       )}
-          {/* Rename group */}
+
+      {/* Confirm participant removal */}
+      {memberToRemove && (
+        <Modal
+          title="Remove group member"
+          onClose={() => !groupSaving && setMemberToRemove(null)}
+        >
+          <div className="space-y-5 p-5">
+            <div className="flex items-start gap-3">
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-red-50 text-red-600">
+                <UserMinus size={20} />
+              </div>
+              <div>
+                <p className="text-sm font-semibold text-gray-900">
+                  Remove {memberToRemove.username}?
+                </p>
+                <p className="mt-1 text-sm leading-6 text-gray-500">
+                  This person will no longer be able to participate in this group.
+                  Their access to previous messages will follow the group history
+                  rules. You can add them again later.
+                </p>
+              </div>
+            </div>
+
+            {groupError && (
+              <p role="alert" className="text-sm text-red-500">
+                {groupError}
+              </p>
+            )}
+
+            <div className="flex justify-end gap-3">
+              <button
+                type="button"
+                disabled={groupSaving}
+                onClick={() => setMemberToRemove(null)}
+                className="rounded-xl border border-gray-200 px-4 py-2.5 text-sm font-medium text-gray-600 hover:bg-gray-50 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={groupSaving}
+                onClick={() => void confirmRemoveGroupMember()}
+                className="flex items-center justify-center gap-2 rounded-xl bg-red-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {groupSaving && <Loader2 size={16} className="animate-spin" />}
+                {groupSaving ? "Removing..." : "Remove member"}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* Rename group */}
       {renameOpen && activeConversation?.type === "group" && (
         <Modal
           title="Rename group"
