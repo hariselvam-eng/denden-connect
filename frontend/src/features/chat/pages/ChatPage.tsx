@@ -139,6 +139,8 @@ export default function ChatPage() {
 
   const [groupCreateOpen, setGroupCreateOpen] = useState(false);
   const [groupManageOpen, setGroupManageOpen] = useState(false);
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [renameTitle, setRenameTitle] = useState("");
   const [groupTitle, setGroupTitle] = useState("");
   const [groupQuery, setGroupQuery] = useState("");
   const [groupResults, setGroupResults] = useState<PublicUser[]>([]);
@@ -582,31 +584,49 @@ useEffect(() => {
     }
   }
 
-  async function renameGroup() {
-    if (!activeConversation) return;
-    const nextTitle = window.prompt(
-      "Enter the new group name",
-      activeConversation.title ?? "",
-    );
-    if (nextTitle === null || !nextTitle.trim()) return;
+  function renameGroup() {
+    if (!activeConversation || !isGroupAdmin) return;
+
+    setRenameTitle(activeConversation.title ?? "");
+    setGroupError(null);
+    setRenameOpen(true);
+  }
+
+  async function saveGroupRename() {
+    if (!activeConversation || !isGroupAdmin) return;
+
+    const nextTitle = renameTitle.trim();
+
+    if (!nextTitle) {
+      setGroupError("Enter a group name.");
+      return;
+    }
+
+    if (nextTitle.length > 150) {
+      setGroupError("Group name cannot exceed 150 characters.");
+      return;
+    }
 
     setGroupSaving(true);
+    setGroupError(null);
+
     try {
-      await chatApi.updateGroupTitle(
-        activeConversation.id,
-        nextTitle.trim(),
-      );
+      await chatApi.updateGroupTitle(activeConversation.id, nextTitle);
+
       const updated = await chatApi.getConversation(activeConversation.id);
+
       setConversations((current) =>
         current.map((item) => (item.id === updated.id ? updated : item)),
       );
+
+      setRenameOpen(false);
+      setGroupError(null);
     } catch {
-      setError("Couldn't rename the group.");
+      setGroupError("Couldn't rename the group. Please try again.");
     } finally {
       setGroupSaving(false);
     }
   }
-
   async function addGroupMember(user: PublicUser) {
     if (!activeConversation) return;
     setGroupSaving(true);
@@ -947,6 +967,26 @@ useEffect(() => {
                 )}
 
                 {visibleMessages.map((msg) => {
+                  if (msg.message_type === "system") {
+                    return (
+                      <div
+                        key={msg.id}
+                        className="mb-5 flex w-full justify-center"
+                      >
+                        <div className="max-w-[90%] rounded-full border border-gray-100 bg-gray-100/80 px-4 py-2 text-center shadow-sm">
+                          <p className="whitespace-pre-wrap break-words text-xs font-medium leading-5 text-gray-500">
+                            {msg.deleted_at
+                              ? "This activity was deleted."
+                              : msg.content}
+                          </p>
+                          <span className="mt-1 block text-[10px] text-gray-400">
+                            {formatTime(msg.created_at)}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  }
+
                   const mine = msg.sender_id === currentUser?.id;
                   const recipient = activeConversation.participants.find(
                     (participant) =>
@@ -1267,6 +1307,76 @@ useEffect(() => {
           </div>
         </Modal>
       )}
-    </main>
+          {/* Rename group */}
+      {renameOpen && activeConversation?.type === "group" && (
+        <Modal
+          title="Rename group"
+          onClose={() => !groupSaving && setRenameOpen(false)}
+        >
+          <div className="space-y-4 p-5">
+            <div>
+              <label
+                htmlFor="vivre-group-rename"
+                className="mb-2 block text-sm font-medium text-gray-700"
+              >
+                Group name
+              </label>
+
+              <input
+                id="vivre-group-rename"
+                autoFocus
+                value={renameTitle}
+                onChange={(event) => {
+                  setRenameTitle(event.target.value);
+                  setGroupError(null);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !groupSaving) {
+                    void saveGroupRename();
+                  }
+                }}
+                maxLength={150}
+                placeholder="Enter group name"
+                disabled={groupSaving}
+                className="w-full rounded-xl border border-gray-200 px-4 py-3 text-sm outline-none transition focus:border-violet-400 focus:ring-2 focus:ring-violet-100 disabled:opacity-50"
+              />
+
+              <p className="mt-1 text-right text-xs text-gray-400">
+                {renameTitle.length}/150
+              </p>
+            </div>
+
+            {groupError && (
+              <p role="alert" className="text-sm text-red-500">
+                {groupError}
+              </p>
+            )}
+
+            <div className="flex justify-end gap-3">
+              <button
+                type="button"
+                disabled={groupSaving}
+                onClick={() => setRenameOpen(false)}
+                className="rounded-xl border border-gray-200 px-4 py-2.5 text-sm font-medium text-gray-600 hover:bg-gray-50 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+
+              <button
+                type="button"
+                disabled={groupSaving || !renameTitle.trim()}
+                onClick={() => void saveGroupRename()}
+                className="flex items-center justify-center gap-2 rounded-xl bg-black px-5 py-2.5 text-sm font-semibold text-white hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {groupSaving && (
+                  <Loader2 size={16} className="animate-spin" />
+                )}
+                {groupSaving ? "Saving..." : "Save changes"}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+</main>
   );
 }

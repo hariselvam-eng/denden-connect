@@ -1,6 +1,6 @@
 
 import hashlib
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,6 +12,8 @@ from app.models import (
 )
 from app.repositories import conversation_repository
 from app.models.outbox_event import OutboxEvent
+from app.models.message import Message
+from app.schemas.message import MessageResponse
 
 
 class ConversationNotFoundError(Exception):
@@ -40,6 +42,50 @@ class ParticipantAlreadyExistsError(Exception):
 
 class LastAdminRemovalError(Exception):
     pass
+
+
+
+def _group_activity_name(user: User) -> str:
+    return user.username
+
+
+async def _record_group_activity(
+    session: AsyncSession,
+    conversation_id: UUID,
+    actor: User,
+    content: str,
+    recipient_user_ids: list[UUID],
+) -> Message:
+    message = Message(
+        conversation_id=conversation_id,
+        sender_id=actor.id,
+        client_message_id=uuid4(),
+        content=content,
+        message_type="system",
+    )
+    session.add(message)
+    await session.flush()
+
+    response = MessageResponse.model_validate(message)
+
+    session.add(
+        OutboxEvent(
+            event_type="group.activity.created",
+            aggregate_id=conversation_id,
+            payload={
+                "conversation_id": str(conversation_id),
+                "recipient_user_ids": [
+                    str(user_id)
+                    for user_id in sorted(set(recipient_user_ids), key=str)
+                ],
+                "event": {
+                    "type": "message.created",
+                    "data": response.model_dump(mode="json"),
+                },
+            },
+        )
+    )
+    return message
 
 
 def _direct_conversation_lock_key(
@@ -163,6 +209,14 @@ async def create_group_conversation(
 
     session.add_all(memberships)
 
+    await _record_group_activity(
+        session,
+        conversation.id,
+        creator,
+        f"{_group_activity_name(creator)} created the group.",
+        list(all_user_ids),
+    )
+
     # Notify every participant that a new group was created.
     # This event is committed atomically with the group and memberships.
     session.add(
@@ -276,12 +330,33 @@ async def add_participant(
     if new_user is None or not new_user.is_active:
         raise UserNotFoundError
 
+    actor = await session.get(User, actor_id)
+    if actor is None:
+        raise UserNotFoundError
+
     session.add(
         ConversationParticipant(
             conversation_id=conversation_id,
             user_id=new_user_id,
             role="member",
         )
+    )
+    await session.flush()
+
+    recipient_result = await session.execute(
+        select(ConversationParticipant.user_id).where(
+            ConversationParticipant.conversation_id == conversation_id
+        )
+    )
+    recipients = list(recipient_result.scalars().all())
+
+    await _record_group_activity(
+        session,
+        conversation_id,
+        actor,
+        f"{_group_activity_name(actor)} added "
+        f"{_group_activity_name(new_user)} to the group.",
+        recipients,
     )
 
     await session.commit()
@@ -336,6 +411,30 @@ async def remove_participant(
         if admin_count <= 1:
             raise LastAdminRemovalError
 
+    actor = await session.get(User, actor_id)
+    target = await session.get(User, target_user_id)
+    if actor is None or target is None:
+        raise UserNotFoundError
+
+    recipient_result = await session.execute(
+        select(ConversationParticipant.user_id).where(
+            ConversationParticipant.conversation_id == conversation_id
+        )
+    )
+    recipients = list(recipient_result.scalars().all())
+
+    # Include the removed user in this event's live delivery.
+    recipients.append(target_user_id)
+
+    await _record_group_activity(
+        session,
+        conversation_id,
+        actor,
+        f"{_group_activity_name(actor)} removed "
+        f"{_group_activity_name(target)} from the group.",
+        recipients,
+    )
+
     await session.delete(target_membership)
     await session.commit()
 
@@ -366,7 +465,34 @@ async def update_group_title(
     if conversation.type != "group" or membership.role != "admin":
         raise AdminPermissionError
 
-    conversation.title = title.strip()
+    actor = await session.get(User, actor_id)
+    if actor is None:
+        raise UserNotFoundError
+
+    old_title = conversation.title
+    new_title = title.strip()
+
+    if not new_title:
+        raise ValueError("Group title cannot be empty.")
+
+    if old_title != new_title:
+        recipient_result = await session.execute(
+            select(ConversationParticipant.user_id).where(
+                ConversationParticipant.conversation_id == conversation_id
+            )
+        )
+        recipients = list(recipient_result.scalars().all())
+
+        conversation.title = new_title
+
+        await _record_group_activity(
+            session,
+            conversation_id,
+            actor,
+            f"{_group_activity_name(actor)} changed the group name "
+            f"from {old_title} to {new_title}.",
+            recipients,
+        )
 
     await session.commit()
 
@@ -374,6 +500,7 @@ async def update_group_title(
         session,
         conversation_id,
     )
+
 
 async def mark_conversation_read(
     session: AsyncSession,

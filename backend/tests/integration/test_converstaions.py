@@ -121,6 +121,23 @@ async def test_create_group_conversation(client):
 
     assert creator_membership["role"] == "admin"
 
+    history = await client.get(
+        f"/api/v1/conversations/{data['id']}/messages",
+        headers=auth(creator),
+    )
+    assert history.status_code == 200
+
+    activity_messages = [
+        message
+        for message in history.json()["messages"]
+        if message["message_type"] == "system"
+    ]
+    assert len(activity_messages) == 1
+    assert activity_messages[0]["content"] == (
+        "group_creator created the group."
+    )
+    assert activity_messages[0]["created_at"] is not None
+
 
 @pytest.mark.asyncio
 async def test_admin_can_add_participant(client):
@@ -147,6 +164,76 @@ async def test_admin_can_add_participant(client):
 
     assert response.status_code == 200
     assert len(response.json()["participants"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_group_member_add_remove_and_rename_activity_is_persisted(client):
+    admin = await create_user(client, "activity_admin")
+    member = await create_user(client, "activity_member")
+    new_member = await create_user(client, "activity_new_member")
+
+    group = await client.post(
+        "/api/v1/conversations/group",
+        headers=auth(admin),
+        json={
+            "title": "Activity Group",
+            "participant_ids": [member["id"]],
+        },
+    )
+
+    assert group.status_code == 201
+    conversation_id = group.json()["id"]
+
+    added = await client.post(
+        f"/api/v1/conversations/{conversation_id}/participants",
+        headers=auth(admin),
+        json={"user_id": new_member["id"]},
+    )
+    assert added.status_code == 200
+
+    removed = await client.delete(
+        f"/api/v1/conversations/{conversation_id}/participants/{member['id']}",
+        headers=auth(admin),
+    )
+    assert removed.status_code == 200
+
+    renamed = await client.patch(
+        f"/api/v1/conversations/{conversation_id}",
+        headers=auth(admin),
+        json={"title": "Renamed Activity Group"},
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["title"] == "Renamed Activity Group"
+
+    history = await client.get(
+        f"/api/v1/conversations/{conversation_id}/messages",
+        headers=auth(admin),
+    )
+    assert history.status_code == 200
+
+    activities = [
+        message
+        for message in history.json()["messages"]
+        if message["message_type"] == "system"
+    ]
+
+    activity_contents = [message["content"] for message in activities]
+
+    expected_activities = [
+        "activity_admin created the group.",
+        "activity_admin added activity_new_member to the group.",
+        "activity_admin removed activity_member from the group.",
+        (
+            "activity_admin changed the group name from "
+            "Activity Group to Renamed Activity Group."
+        ),
+    ]
+
+    for expected in expected_activities:
+        assert expected in activity_contents
+
+    for activity in activities:
+        assert activity["created_at"] is not None
 
 
 @pytest.mark.asyncio
@@ -313,9 +400,14 @@ async def test_message_history(client):
     assert response.status_code == 200
 
     data = response.json()
-    assert len(data["messages"]) == 3
+    text_messages = [
+        message
+        for message in data["messages"]
+        if message["message_type"] == "text"
+    ]
+    assert len(text_messages) == 3
     assert [
-        message["content"] for message in data["messages"]
+        message["content"] for message in text_messages
     ] == [
         "First message",
         "Second message",
@@ -374,8 +466,13 @@ async def test_message_pagination(client):
 
     second_data = second_page.json()
 
-    assert len(second_data["messages"]) == 1
-    assert second_data["messages"][0]["content"] == "Message 1"
+    second_page_text = [
+        message
+        for message in second_data["messages"]
+        if message["message_type"] == "text"
+    ]
+    assert len(second_page_text) == 1
+    assert second_page_text[0]["content"] == "Message 1"
     assert second_data["has_more"] is False
 
 
@@ -526,7 +623,11 @@ async def test_duplicate_message_retry_returns_original(client):
         headers=auth(sender),
     )
 
-    messages = history.json()["messages"]
+    messages = [
+        message
+        for message in history.json()["messages"]
+        if message["message_type"] == "text"
+    ]
 
     assert len(messages) == 1
     assert messages[0]["id"] == first.json()["id"]
@@ -573,8 +674,13 @@ async def test_idempotency_key_with_different_content_returns_409(client):
         headers=auth(sender),
     )
 
-    assert len(history.json()["messages"]) == 1
-    assert history.json()["messages"][0]["content"] == "Original content"
+    text_messages = [
+        message
+        for message in history.json()["messages"]
+        if message["message_type"] == "text"
+    ]
+    assert len(text_messages) == 1
+    assert text_messages[0]["content"] == "Original content"
 @pytest.mark.asyncio
 async def test_different_idempotency_keys_create_distinct_messages(client):
     sender = await create_user(client, "idem_distinct_sender")
@@ -617,7 +723,12 @@ async def test_different_idempotency_keys_create_distinct_messages(client):
         headers=auth(sender),
     )
 
-    assert len(history.json()["messages"]) == 2
+    text_messages = [
+        message
+        for message in history.json()["messages"]
+        if message["message_type"] == "text"
+    ]
+    assert len(text_messages) == 2
 @pytest.mark.asyncio
 async def test_duplicate_message_retry_creates_only_one_outbox_event(
     client,
@@ -736,7 +847,11 @@ async def test_concurrent_duplicate_messages_create_only_one_message(client):
 
     assert history.status_code == 200
 
-    messages = history.json()["messages"]
+    messages = [
+        message
+        for message in history.json()["messages"]
+        if message["message_type"] == "text"
+    ]
 
     assert len(messages) == 1
     assert messages[0]["client_message_id"] == client_message_id
