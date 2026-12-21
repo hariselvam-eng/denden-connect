@@ -29,7 +29,7 @@ export interface ConversationDetail extends Conversation {
 }
 
 export interface ConversationListResponse {
-  conversations: Conversation[];
+  conversations: ConversationDetail[];
   total: number;
 }
 

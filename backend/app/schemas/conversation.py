@@ -75,7 +75,7 @@ class ConversationDetailResponse(ConversationResponse):
 
 
 class ConversationListResponse(BaseModel):
-    conversations: list[ConversationResponse]
+    conversations: list[ConversationDetailResponse]
     total: int
 
 

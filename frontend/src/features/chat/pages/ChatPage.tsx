@@ -1,5 +1,5 @@
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   CheckCheck,
@@ -15,6 +15,7 @@ import {
   UserPlus,
   UserMinus,
   Pencil,
+  Reply,
 } from "lucide-react";
 
 import { chatApi } from "../services/chat-api";
@@ -128,6 +129,7 @@ export default function ChatPage() {
 
   const [search, setSearch] = useState("");
   const [message, setMessage] = useState("");
+  const [replyingTo, setReplyingTo] = useState<Message | null>(null);
   const [mobileSidebar, setMobileSidebar] = useState(false);
 
   const [newChatOpen, setNewChatOpen] = useState(false);
@@ -194,39 +196,63 @@ export default function ChatPage() {
     [conversations, currentUser?.id, search],
   );
 
-  const loadConversations = useCallback(async () => {
-    try {
-      const result = await chatApi.getConversations();
+  const conversationsRequestRef = useRef<Promise<void> | null>(null);
+  const pendingConversationRefreshRef = useRef(false);
+  const conversationRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-      const detailed = await Promise.all(
-        result.conversations.map(async (conversation) => {
-          const detail = await chatApi.getConversation(conversation.id);
-          return {
-            ...detail,
-            unread_count: conversation.unread_count ?? 0,
-            last_message_preview: conversation.last_message_preview ?? null,
-            last_message_at: conversation.last_message_at ?? null,
-            last_message_deleted: conversation.last_message_deleted ?? false,
-            is_removed: conversation.is_removed ?? detail.is_removed ?? false,
-            removed_at: conversation.removed_at ?? detail.removed_at ?? null,
-            updated_at: conversation.updated_at,
-          };
-        }),
-      );
-
-      setConversations(detailed);
-      setActiveId((current) =>
-        current && detailed.some((item) => item.id === current)
-          ? current
-          : detailed[0]?.id ?? null,
-      );
-      setError(null);
-    } catch {
-      setError("Couldn't load conversations. Please try again.");
-    } finally {
-      setLoadingConversations(false);
+  const loadConversations = useCallback(function loadConversations() {
+    if (conversationsRequestRef.current) {
+      pendingConversationRefreshRef.current = true;
+      return conversationsRequestRef.current;
     }
+
+    setLoadingConversations(true);
+
+    const request = (async () => {
+      try {
+        const result = await chatApi.getConversations();
+        const detailed = result.conversations;
+
+        setConversations(detailed);
+        setActiveId((current) =>
+          current && detailed.some((item) => item.id === current)
+            ? current
+            : detailed[0]?.id ?? null,
+        );
+        setError(null);
+      } catch {
+        setError("Couldn't load conversations. Please try again.");
+      } finally {
+        setLoadingConversations(false);
+      }
+    })();
+
+    conversationsRequestRef.current = request;
+
+    void request.finally(() => {
+      if (conversationsRequestRef.current === request) {
+        conversationsRequestRef.current = null;
+      }
+
+      if (pendingConversationRefreshRef.current) {
+        pendingConversationRefreshRef.current = false;
+        void loadConversations();
+      }
+    });
+
+    return request;
   }, []);
+
+  const scheduleConversationRefresh = useCallback(() => {
+    if (conversationRefreshTimerRef.current !== null) {
+      clearTimeout(conversationRefreshTimerRef.current);
+    }
+
+    conversationRefreshTimerRef.current = setTimeout(() => {
+      conversationRefreshTimerRef.current = null;
+      void loadConversations();
+    }, 300);
+  }, [loadConversations]);
 
   useEffect(() => {
     void loadConversations();
@@ -252,7 +278,7 @@ useEffect(() => {
         event.type === "conversation.created" ||
         event.type === "conversation.updated"
       ) {
-        void loadConversations();
+        scheduleConversationRefresh();
       }
     },
   );
@@ -261,12 +287,12 @@ useEffect(() => {
     disposed = true;
     socket.close();
   };
-}, [currentUser?.id, loadConversations]);
+}, [currentUser?.id, scheduleConversationRefresh]);
 
   // Refresh conversations when the user returns to the app.
   useEffect(() => {
     const refresh = () => {
-      void loadConversations();
+      scheduleConversationRefresh();
     };
 
     const handleVisibilityChange = () => {
@@ -281,8 +307,13 @@ useEffect(() => {
     return () => {
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
+
+      if (conversationRefreshTimerRef.current !== null) {
+        clearTimeout(conversationRefreshTimerRef.current);
+        conversationRefreshTimerRef.current = null;
+      }
     };
-  }, [loadConversations]);
+  }, [scheduleConversationRefresh]);
 
 
   // Load messages and mark the latest loaded message read.
@@ -751,6 +782,7 @@ async function confirmRemoveGroupMember() {
       const created = await chatApi.sendMessage(conversationId, {
         client_message_id: crypto.randomUUID(),
         content,
+        reply_to_message_id: replyingTo?.id ?? null,
       });
 
       if (activeId === conversationId) {
@@ -766,6 +798,7 @@ async function confirmRemoveGroupMember() {
         );
       }
       setMessage("");
+      setReplyingTo(null);
     } catch {
       setError("Message couldn't be sent. Please retry.");
     } finally {
@@ -774,6 +807,7 @@ async function confirmRemoveGroupMember() {
   }
 
   function selectConversation(id: string) {
+    setReplyingTo(null);
     setActiveId(id);
     setMobileSidebar(false);
     setError(null);
@@ -1050,8 +1084,24 @@ async function confirmRemoveGroupMember() {
                   const seen =
                     mine && recipient ? hasReadMessage(msg, recipient) : false;
 
+                  const repliedMessage = msg.reply_to_message_id
+                    ? visibleMessages.find(
+                        (item) => item.id === msg.reply_to_message_id,
+                      )
+                    : undefined;
+
+                  const repliedSender = repliedMessage
+                    ? repliedMessage.sender_id === currentUser?.id
+                      ? "You"
+                      : activeConversation.participants.find(
+                          (participant) =>
+                            participant.user_id === repliedMessage.sender_id,
+                        )?.username ?? "Unknown sender"
+                    : "";
+
                   return (
                     <div
+                      id={`message-${msg.id}`}
                       key={msg.id}
                       className={`mb-4 flex ${
                         mine ? "justify-end" : "justify-start"
@@ -1064,12 +1114,60 @@ async function confirmRemoveGroupMember() {
                             : "rounded-bl-md border border-gray-100 bg-white text-gray-800 shadow-sm"
                         }`}
                       >
+                        {msg.reply_to_message_id && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              document
+                                .getElementById(
+                                  `message-${msg.reply_to_message_id}`,
+                                )
+                                ?.scrollIntoView({
+                                  behavior: "smooth",
+                                  block: "center",
+                                });
+                            }}
+                            className={`mb-2 block w-full rounded-lg border-l-2 px-3 py-2 text-left text-xs ${
+                              mine
+                                ? "border-white/60 bg-white/10 text-white/80"
+                                : "border-gray-400 bg-gray-50 text-gray-600"
+                            }`}
+                            aria-label="Jump to replied message"
+                          >
+                            <span className="mb-1 block font-semibold">
+                              {repliedSender || "Original message"}
+                            </span>
+                            <span className="block truncate">
+                              {repliedMessage?.deleted_at
+                                ? "This message was deleted."
+                                : repliedMessage?.content ??
+                                  "Original message unavailable"}
+                            </span>
+                          </button>
+                        )}
+
                         <p className="whitespace-pre-wrap break-words text-sm leading-6">
                           {msg.deleted_at
                             ? "This message was deleted."
                             : msg.content}
                         </p>
-                        <div className="mt-2 flex items-center justify-end gap-1 text-[10px] text-gray-400">
+                        <div className="mt-2 flex items-center justify-between gap-3">
+                          <button
+                            type="button"
+                            onClick={() => setReplyingTo(msg)}
+                            disabled={Boolean(msg.deleted_at) || isRemovedMember}
+                            className={`inline-flex items-center gap-1 text-[10px] ${
+                              mine
+                                ? "text-white/70 hover:text-white"
+                                : "text-gray-400 hover:text-gray-700"
+                            } disabled:cursor-not-allowed disabled:opacity-40`}
+                            aria-label="Reply to message"
+                          >
+                            <Reply size={12} />
+                            Reply
+                          </button>
+
+                          <div className="flex items-center justify-end gap-1 text-[10px] text-gray-400">
                           {formatTime(msg.created_at)}
                           {mine && activeConversation.type === "direct" && (
                             <span
@@ -1080,6 +1178,7 @@ async function confirmRemoveGroupMember() {
                               <CheckCheck size={13} />
                             </span>
                           )}
+                          </div>
                         </div>
                       </div>
                     </div>
@@ -1099,6 +1198,35 @@ async function confirmRemoveGroupMember() {
                   </div>
                 ) : (
                   <>
+                    {replyingTo && (
+                      <div className="mx-auto mb-2 flex max-w-4xl items-center justify-between rounded-xl border border-gray-200 bg-gray-50 px-4 py-3">
+                        <div className="min-w-0 border-l-2 border-gray-400 pl-3">
+                          <p className="text-xs font-semibold text-gray-700">
+                            Replying to{" "}
+                            {replyingTo.sender_id === currentUser?.id
+                              ? "yourself"
+                              : activeConversation.participants.find(
+                                  (participant) =>
+                                    participant.user_id === replyingTo.sender_id,
+                                )?.username ?? "message"}
+                          </p>
+                          <p className="mt-1 truncate text-xs text-gray-500">
+                            {replyingTo.deleted_at
+                              ? "This message was deleted."
+                              : replyingTo.content}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setReplyingTo(null)}
+                          className="ml-3 rounded-lg p-2 text-gray-500 hover:bg-gray-200"
+                          aria-label="Cancel reply"
+                        >
+                          <X size={16} />
+                        </button>
+                      </div>
+                    )}
+
                     <div className="mx-auto flex max-w-4xl items-end gap-2 rounded-2xl border border-gray-200 bg-white p-2 shadow-sm">
                       <textarea
                         value={message}

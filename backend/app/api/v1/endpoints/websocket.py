@@ -403,6 +403,7 @@ async def conversation_websocket(
                         "client_message_id"
                     ),
                     content=payload.get("content", ""),
+                    reply_to_message_id=payload.get("reply_to_message_id"),
                 )
             except ValidationError:
                 await websocket.send_json({
