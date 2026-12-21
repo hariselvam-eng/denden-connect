@@ -128,9 +128,16 @@ export default function ChatPage() {
     useState<string | null>(null);
 
   const [search, setSearch] = useState("");
-  const [message, setMessage] = useState("");
+    const [message, setMessage] = useState("");
   const [replyingTo, setReplyingTo] = useState<Message | null>(null);
+
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
   const [mobileSidebar, setMobileSidebar] = useState(false);
+
+const [activeMessageMenuId, setActiveMessageMenuId] =
+  useState<string | null>(null);
 
   const [newChatOpen, setNewChatOpen] = useState(false);
   const [userQuery, setUserQuery] = useState("");
@@ -430,14 +437,41 @@ useEffect(() => {
           return;
         }
 
+        if (event.type === "message.updated" && event.data) {
+          const updatedEvent = event.data as {
+            conversation_id?: string;
+            message_id?: string;
+            content?: string;
+            edited_at?: string | null;
+          };
+
+          if (
+            updatedEvent.conversation_id !== conversationId ||
+            !updatedEvent.message_id
+          ) {
+            return;
+          }
+
+          setMessages((current) =>
+            current.map((item) =>
+              item.id === updatedEvent.message_id
+                ? {
+                    ...item,
+                    content: updatedEvent.content ?? item.content,
+                    edited_at: updatedEvent.edited_at ?? item.edited_at,
+                  }
+                : item,
+            ),
+          );
+          return;
+        }
+
         const incoming: Message[] =
           event.type === "message.created" && event.data
             ? [event.data]
-            : event.type === "message.sync" &&
-                Array.isArray(event.messages)
+            : event.type === "message.sync" && Array.isArray(event.messages)
               ? event.messages
               : [];
-
         const relevant = incoming.filter(
           (item) => item.conversation_id === conversationId,
         );
@@ -806,8 +840,45 @@ async function confirmRemoveGroupMember() {
     }
   }
 
+  async function saveMessageEdit() {
+    const content = editDraft.trim();
+
+    if (!content || !activeId || !editingMessageId || savingEdit) return;
+
+    const conversationId = activeId;
+    const messageId = editingMessageId;
+
+    setSavingEdit(true);
+    setError(null);
+
+    try {
+      const updated = await chatApi.editMessage(
+        conversationId,
+        messageId,
+        content,
+      );
+
+      if (activeId === conversationId) {
+        setMessages((current) =>
+          current.map((item) => (item.id === updated.id ? updated : item)),
+        );
+      }
+
+      setEditingMessageId(null);
+      setEditDraft("");
+      setActiveMessageMenuId(null);
+    } catch {
+      setError("Message couldn't be edited. Please try again.");
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
   function selectConversation(id: string) {
     setReplyingTo(null);
+    setEditingMessageId(null);
+    setEditDraft("");
+    setActiveMessageMenuId(null);
     setActiveId(id);
     setMobileSidebar(false);
     setError(null);
@@ -1063,9 +1134,9 @@ async function confirmRemoveGroupMember() {
                         className="mb-5 flex w-full justify-center"
                       >
                         <div className="max-w-[90%] rounded-full border border-gray-100 bg-gray-100/80 px-4 py-2 text-center shadow-sm">
-                          <p className="whitespace-pre-wrap break-words text-xs font-medium leading-5 text-gray-500">
+                          <p className="whitespace-pre-wrap break-words text-sm leading-6">
                             {msg.deleted_at
-                              ? "This activity was deleted."
+                              ? "This message was deleted."
                               : msg.content}
                           </p>
                           <span className="mt-1 block text-[10px] text-gray-400">
@@ -1077,6 +1148,12 @@ async function confirmRemoveGroupMember() {
                   }
 
                   const mine = msg.sender_id === currentUser?.id;
+                  const messageAge = Date.now() - new Date(msg.created_at).getTime();
+                  const canEdit =
+                    mine &&
+                    !msg.deleted_at &&
+                    messageAge >= 0 &&
+                    messageAge <= 15 * 60 * 1000;
                   const recipient = activeConversation.participants.find(
                     (participant) =>
                       participant.user_id !== currentUser?.id,
@@ -1146,29 +1223,108 @@ async function confirmRemoveGroupMember() {
                           </button>
                         )}
 
-                        <p className="whitespace-pre-wrap break-words text-sm leading-6">
-                          {msg.deleted_at
-                            ? "This message was deleted."
-                            : msg.content}
-                        </p>
+                        {editingMessageId === msg.id ? (
+                          <div className="min-w-[220px] space-y-2">
+                            <textarea
+                              value={editDraft}
+                              onChange={(event) => setEditDraft(event.target.value)}
+                              onKeyDown={(event) => {
+                                if (event.key === "Escape" && !savingEdit) {
+                                  setEditingMessageId(null);
+                                  setEditDraft("");
+                                }
+                              }}
+                              rows={3}
+                              maxLength={10000}
+                              autoFocus
+                              disabled={savingEdit}
+                              className="w-full resize-y rounded-xl border border-gray-300 bg-white p-3 text-sm text-gray-900 outline-none focus:border-violet-500 disabled:opacity-60"
+                            />
+                            <div className="flex justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingMessageId(null);
+                                  setEditDraft("");
+                                }}
+                                disabled={savingEdit}
+                                className="rounded-lg px-3 py-1.5 text-xs text-gray-500 hover:bg-white/10 disabled:opacity-50"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void saveMessageEdit()}
+                                disabled={!editDraft.trim() || savingEdit}
+                                className="rounded-lg bg-violet-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+                              >
+                                {savingEdit ? "Saving..." : "Save"}
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <p className="whitespace-pre-wrap break-words text-sm leading-6">
+                            {msg.deleted_at
+                              ? "This message was deleted."
+                              : msg.content}
+                          </p>
+                        )}
                         <div className="mt-2 flex items-center justify-between gap-3">
-                          <button
-                            type="button"
-                            onClick={() => setReplyingTo(msg)}
-                            disabled={Boolean(msg.deleted_at) || isRemovedMember}
-                            className={`inline-flex items-center gap-1 text-[10px] ${
-                              mine
-                                ? "text-white/70 hover:text-white"
-                                : "text-gray-400 hover:text-gray-700"
-                            } disabled:cursor-not-allowed disabled:opacity-40`}
-                            aria-label="Reply to message"
-                          >
-                            <Reply size={12} />
-                            Reply
-                          </button>
+                          <div className="flex items-center gap-3">
+                            <button
+                              type="button"
+                              onClick={() => setReplyingTo(msg)}
+                              disabled={Boolean(msg.deleted_at) || isRemovedMember || editingMessageId === msg.id}
+                              className={`inline-flex items-center gap-1 text-[10px] ${
+                                mine
+                                  ? "text-white/70 hover:text-white"
+                                  : "text-gray-400 hover:text-gray-700"
+                              } disabled:cursor-not-allowed disabled:opacity-40`}
+                              aria-label="Reply to message"
+                            >
+                              <Reply size={12} />
+                              Reply
+                            </button>
+
+                            {canEdit && editingMessageId !== msg.id && (
+                              <div className="relative">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setActiveMessageMenuId((current) =>
+                                      current === msg.id ? null : msg.id,
+                                    )
+                                  }
+                                  className="rounded-md p-1 text-white/70 hover:bg-white/10 hover:text-white"
+                                  aria-label="Message options"
+                                  aria-expanded={activeMessageMenuId === msg.id}
+                                >
+                                  <MoreHorizontal size={15} />
+                                </button>
+
+                                {activeMessageMenuId === msg.id && (
+                                  <div className="absolute bottom-full right-0 z-20 mb-1 min-w-28 overflow-hidden rounded-xl border border-gray-200 bg-white py-1 text-gray-700 shadow-lg">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setEditingMessageId(msg.id);
+                                        setEditDraft(msg.content);
+                                        setActiveMessageMenuId(null);
+                                      }}
+                                      className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs hover:bg-gray-50"
+                                    >
+                                      <Pencil size={13} />
+                                      Edit message
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
 
                           <div className="flex items-center justify-end gap-1 text-[10px] text-gray-400">
-                          {formatTime(msg.created_at)}
+                            {msg.edited_at && <span className="italic">Edited</span>}
+                            {formatTime(msg.created_at)}
                           {mine && activeConversation.type === "direct" && (
                             <span
                               title={seen ? "Seen" : "Sent"}
@@ -1253,8 +1409,8 @@ async function confirmRemoveGroupMember() {
                     </div>
                     <p className="mt-3 text-center text-[10px] text-gray-400">
                       {sending
-                        ? "Sending?"
-                        : "Press Enter to send ? Shift + Enter for a new line"}
+                        ? "Sending…"
+                        : "Press Enter to send · Shift + Enter for a new line"}
                     </p>
                   </>
                 )}

@@ -11,6 +11,10 @@ from app.schemas.message import MessageResponse
 from sqlalchemy import select, update, func
 from app.models import Conversation, ConversationParticipant
 
+from datetime import datetime, timedelta, timezone
+
+MESSAGE_EDIT_WINDOW = timedelta(minutes=15)
+
 class MessageAccessError(Exception):
     pass
 
@@ -286,6 +290,7 @@ async def get_messages_after(
         "has_more": has_more,
     }
 
+
 async def mutate_message(
     session: AsyncSession,
     conversation_id: UUID,
@@ -320,6 +325,23 @@ async def mutate_message(
         if existing.deleted_at is not None:
             raise MessageMutationError("Message has already been deleted")
 
+        # Apply the 15-minute restriction only to editing.
+        if not delete:
+            created_at = existing.created_at
+
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=timezone.utc)
+
+            elapsed = datetime.now(timezone.utc) - created_at
+
+            if elapsed > MESSAGE_EDIT_WINDOW:
+                raise MessageMutationError(
+                    "Messages can only be edited within 15 minutes of sending."
+                )
+
+            if content is None or not content.strip():
+                raise MessageMutationError("Content is required")
+
         if delete:
             message = await message_repository.soft_delete_message(
                 session,
@@ -329,9 +351,6 @@ async def mutate_message(
             )
             event_type = "message.deleted"
         else:
-            if content is None:
-                raise MessageMutationError("Content is required")
-
             message = await message_repository.edit_message(
                 session,
                 conversation_id,
@@ -366,6 +385,7 @@ async def mutate_message(
                 ConversationParticipant.removed_at.is_(None),
             )
         )
+
         recipient_user_ids = [
             str(user_id)
             for user_id in recipient_result.scalars().all()

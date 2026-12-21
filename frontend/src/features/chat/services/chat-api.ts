@@ -203,6 +203,19 @@ export const chatApi = {
     return response.data;
   },
 
+  async editMessage(
+    conversationId: string,
+    messageId: string,
+    content: string,
+  ): Promise<Message> {
+    const response = await api.patch<Message>(
+      `/conversations/${conversationId}/messages/${messageId}`,
+      { content },
+    );
+
+    return response.data;
+  },
+
   // ------------------------------------------
   // USER SEARCH
   // ------------------------------------------
