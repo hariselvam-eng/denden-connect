@@ -206,6 +206,9 @@ const [activeMessageMenuId, setActiveMessageMenuId] =
   const conversationsRequestRef = useRef<Promise<void> | null>(null);
   const pendingConversationRefreshRef = useRef(false);
   const conversationRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // The sidebar loader is only for the first fetch. Realtime/background
+  // refreshes must not unmount the already-rendered conversation rows.
+  const initialConversationsLoadAttemptedRef = useRef(false);
 
   const loadConversations = useCallback(function loadConversations() {
     if (conversationsRequestRef.current) {
@@ -213,7 +216,10 @@ const [activeMessageMenuId, setActiveMessageMenuId] =
       return conversationsRequestRef.current;
     }
 
-    setLoadingConversations(true);
+    const isInitialLoad = !initialConversationsLoadAttemptedRef.current;
+    if (isInitialLoad) {
+      setLoadingConversations(true);
+    }
 
     const request = (async () => {
       try {
@@ -230,7 +236,10 @@ const [activeMessageMenuId, setActiveMessageMenuId] =
       } catch {
         setError("Couldn't load conversations. Please try again.");
       } finally {
-        setLoadingConversations(false);
+        if (isInitialLoad) {
+          initialConversationsLoadAttemptedRef.current = true;
+          setLoadingConversations(false);
+        }
       }
     })();
 
@@ -437,34 +446,35 @@ useEffect(() => {
           return;
         }
 
-        if (event.type === "message.updated" && event.data) {
-          const updatedEvent = event.data as {
-            conversation_id?: string;
-            message_id?: string;
-            content?: string;
-            edited_at?: string | null;
-          };
+        if (event.type === "message.updated") {
+  const updatedEvent = (event.data ?? event) as {
+    conversation_id?: string;
+    message_id?: string;
+    content?: string;
+    edited_at?: string | null;
+  };
 
-          if (
-            updatedEvent.conversation_id !== conversationId ||
-            !updatedEvent.message_id
-          ) {
-            return;
+  if (
+    updatedEvent.conversation_id !== conversationId ||
+    !updatedEvent.message_id
+  ) {
+    return;
+  }
+
+  setMessages((current) =>
+    current.map((item) =>
+      item.id === updatedEvent.message_id
+        ? {
+            ...item,
+            content: updatedEvent.content ?? item.content,
+            edited_at: updatedEvent.edited_at ?? item.edited_at,
           }
+        : item,
+    ),
+  );
 
-          setMessages((current) =>
-            current.map((item) =>
-              item.id === updatedEvent.message_id
-                ? {
-                    ...item,
-                    content: updatedEvent.content ?? item.content,
-                    edited_at: updatedEvent.edited_at ?? item.edited_at,
-                  }
-                : item,
-            ),
-          );
-          return;
-        }
+  return;
+}
 
         const incoming: Message[] =
           event.type === "message.created" && event.data
@@ -477,17 +487,31 @@ useEffect(() => {
         );
         if (!relevant.length) return;
 
-        setMessages((current) => {
-          const byId = new Map(current.map((item) => [item.id, item]));
-          relevant.forEach((item) => {
-            if (item?.id) byId.set(item.id, item);
-          });
-          return [...byId.values()].sort(
-            (a, b) =>
-              new Date(a.created_at).getTime() -
-              new Date(b.created_at).getTime(),
-          );
-        });
+       setMessages((current) => {
+  const byId = new Map(
+    current.map((item) => [item.id, item]),
+  );
+
+  relevant.forEach((incomingMessage) => {
+    for (const [existingId, existingMessage] of byId) {
+      if (
+        existingMessage.client_message_id ===
+          incomingMessage.client_message_id &&
+        existingId !== incomingMessage.id
+      ) {
+        byId.delete(existingId);
+      }
+    }
+
+    byId.set(incomingMessage.id, incomingMessage);
+  });
+
+  return [...byId.values()].sort(
+    (a, b) =>
+      new Date(a.created_at).getTime() -
+      new Date(b.created_at).getTime(),
+  );
+});
 
         if (
           document.visibilityState === "visible" &&
@@ -799,46 +823,95 @@ async function confirmRemoveGroupMember() {
     }
   }
 
-  async function sendMessage() {
-    const content = message.trim();
-    if (!content || !activeId || sending || isRemovedMember) return;
+async function sendMessage() {
+  const content = message.trim();
+  if (!content || !activeId || sending || isRemovedMember) return;
 
-    if (!currentUser?.id) {
-      setError("Your session is unavailable. Please sign in again.");
-      return;
-    }
+  if (!currentUser?.id) {
+    setError("Your session is unavailable. Please sign in again.");
+    return;
+  }
 
-    const conversationId = activeId;
-    setSending(true);
-    setError(null);
+  const conversationId = activeId;
+  const clientMessageId = crypto.randomUUID();
+  const replyToId = replyingTo?.id ?? null;
 
-    try {
-      const created = await chatApi.sendMessage(conversationId, {
-        client_message_id: crypto.randomUUID(),
-        content,
-        reply_to_message_id: replyingTo?.id ?? null,
+  const optimisticMessage: Message = {
+    id: `optimistic-${clientMessageId}`,
+    conversation_id: conversationId,
+    sender_id: currentUser.id,
+    client_message_id: clientMessageId,
+    reply_to_message_id: replyToId,
+    content,
+    message_type: "text",
+    created_at: new Date().toISOString(),
+    edited_at: null,
+    deleted_at: null,
+  };
+
+  setSending(true);
+  setError(null);
+  setMessage("");
+  setMessagesConversationId(conversationId);
+
+  setMessages((current) =>
+    [...current, optimisticMessage].sort(
+      (a, b) =>
+        new Date(a.created_at).getTime() -
+        new Date(b.created_at).getTime(),
+    ),
+  );
+
+  try {
+    const created = await chatApi.sendMessage(conversationId, {
+      client_message_id: clientMessageId,
+      content,
+      reply_to_message_id: replyToId,
+    });
+
+    if (activeId === conversationId) {
+      setMessages((current) => {
+        const withoutPending = current.filter(
+          (item) => item.client_message_id !== clientMessageId,
+        );
+
+        if (withoutPending.some((item) => item.id === created.id)) {
+          return withoutPending;
+        }
+
+        return [...withoutPending, created].sort(
+          (a, b) =>
+            new Date(a.created_at).getTime() -
+            new Date(b.created_at).getTime(),
+        );
       });
 
-      if (activeId === conversationId) {
-        setMessagesConversationId(conversationId);
-        setMessages((current) =>
-          current.some((item) => item.id === created.id)
-            ? current
-            : [...current, created].sort(
-                (a, b) =>
-                  new Date(a.created_at).getTime() -
-                  new Date(b.created_at).getTime(),
-              ),
-        );
-      }
-      setMessage("");
       setReplyingTo(null);
-    } catch {
-      setError("Message couldn't be sent. Please retry.");
-    } finally {
-      setSending(false);
     }
+  } catch {
+    if (activeId === conversationId) {
+      setMessages((current) => {
+        const alreadySynced = current.some(
+          (item) =>
+            item.client_message_id === clientMessageId &&
+            item.id !== optimisticMessage.id,
+        );
+
+        return alreadySynced
+          ? current
+          : current.filter(
+              (item) => item.id !== optimisticMessage.id,
+            );
+      });
+
+      setMessage((current) => current || content);
+    }
+
+    setError("Message couldn't be sent. Please retry.");
+  } finally {
+    setSending(false);
   }
+}
 
   async function saveMessageEdit() {
     const content = editDraft.trim();
@@ -916,7 +989,7 @@ async function confirmRemoveGroupMember() {
             <button
               type="button"
               onClick={() => {
-                setLoadingConversations(true);
+
                 void loadConversations();
               }}
               className="rounded-xl p-2 text-gray-500 hover:bg-gray-100"
